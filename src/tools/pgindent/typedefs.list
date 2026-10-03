@@ -1332,6 +1332,7 @@ IndexScanDescData
 IndexScanHeapData
 IndexScanInstrumentation
 IndexScanState
+IndexScanWorkerInstrumentation
 IndexStateFlagsAction
 IndexStmt
 IndexTuple
