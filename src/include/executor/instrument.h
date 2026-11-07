@@ -109,6 +109,12 @@ typedef struct Instrumentation
 /*
  * Query-related instrumentation tracking.
  *
+ * A QueryInstrumentation is the entry for a statement, whether a query or a
+ * utility command, or for a comparable unit of work such as a parallel
+ * worker's run or VACUUM of one relation.  It is referred to as a query entry
+ * throughout, as opposed to its child entries (e.g. plan nodes) and plain
+ * entries.
+ *
  * Usage:
  * - Allocate with InstrQueryAlloc, and release with InstrQueryFree
  * - Call InstrQueryStart before the activity you want to measure
@@ -120,6 +126,8 @@ typedef struct Instrumentation
  * InstrQueryStopFinalize.
  *
  * Aborts are handled through the resource owner the entry is registered with.
+ * Utility statements are measured with an entry in caller-provided memory
+ * instead, see InstrQueryInit.
  *
  * See README.instrument for how totals, aborts, memory and parallel workers
  * are handled.
@@ -287,6 +295,8 @@ extern void InstrAccumStack(Instrumentation *dst, Instrumentation *add);
 
 extern QueryInstrumentation *InstrQueryAlloc(int instrument_options);
 extern void InstrQueryFree(QueryInstrumentation *qinstr);
+extern void InstrQueryInit(QueryInstrumentation *qinstr,
+						   int instrument_options);
 extern void InstrQueryStart(QueryInstrumentation *instr);
 extern void InstrQueryStop(QueryInstrumentation *instr);
 extern void InstrQueryStopFinalize(QueryInstrumentation *instr);
