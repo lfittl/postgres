@@ -258,8 +258,6 @@ typedef struct InstrStackState
 	struct Instrumentation *current_instr;
 } InstrStackState;
 
-extern PGDLLIMPORT WalUsage pgWalUsage;
-
 /*
  * The top instrumentation represents a running total of the current backend
  * WAL/buffer usage information. This will not be updated immediately, but
@@ -325,6 +323,7 @@ InstrPopStack(BaseInstrumentation *instr)
 extern void InstrInitBase(BaseInstrumentation *instr, int instrument_options);
 extern void InstrStartBase(BaseInstrumentation *instr);
 extern void InstrStopBase(BaseInstrumentation *instr);
+extern void InstrStackFinalizeAll(void);
 extern void InstrAccumStack(BaseInstrumentation *dst, BaseInstrumentation *add);
 
 extern Instrumentation *InstrAlloc(int instrument_options);
@@ -382,11 +381,9 @@ extern void WalUsageAccumDiff(WalUsage *dst, const WalUsage *add,
 	} while (0)
 
 #define INSTR_WALUSAGE_INCR(fld) do { \
-		pgWalUsage.fld++; \
 		instr_stack.current->walusage.fld++; \
 	} while (0)
 #define INSTR_WALUSAGE_ADD(fld,val) do { \
-		pgWalUsage.fld += (val); \
 		instr_stack.current->walusage.fld += (val); \
 	} while (0)
 

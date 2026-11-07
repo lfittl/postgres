@@ -27,7 +27,6 @@
 
 static void InstrPassOnUsage(Instrumentation *instr);
 
-WalUsage	pgWalUsage;
 BaseInstrumentation instr_top;
 InstrStackState instr_stack = {
 	.stack_space = 0,
@@ -203,6 +202,26 @@ InstrStopFinalizeBase(BaseInstrumentation *instr, bool allow_stopped)
 	if (!(allow_stopped && instr->need_timer &&
 		  INSTR_TIME_IS_ZERO(instr->starttime)))
 		InstrStopBase(instr);
+}
+
+/*
+ * Finalize whatever is still on the stack into instr_top, at process exit.
+ * This is for entries a FATAL error left behind, see "Abort Safety" in
+ * README.instrument.
+ */
+void
+InstrStackFinalizeAll(void)
+{
+	/*
+	 * Finalizing an Instrumentation pops whatever is above it, which can only
+	 * be child entries, whose counters are part of its total.
+	 */
+	while (instr_stack.current_instr != NULL)
+		InstrFinish(instr_stack.current_instr, true);
+
+	/* Nothing else is expected to be left, but make sure of it */
+	instr_stack.stack_size = 0;
+	instr_stack.current = &instr_top;
 }
 
 /* Query instrumentation handling */
