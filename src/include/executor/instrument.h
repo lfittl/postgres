@@ -69,6 +69,16 @@ typedef enum InstrumentOption
 } InstrumentOption;
 
 /*
+ * Buffer and WAL usage kept apart from the counters of a stack entry, e.g.
+ * what parallel workers did, see QueryInstrumentation
+ */
+typedef struct InstrUsage
+{
+	BufferUsage bufusage;
+	WalUsage	walusage;
+} InstrUsage;
+
+/*
  * Instrumentation base class for capturing time and WAL/buffer usage
  *
  * If used directly:
@@ -85,12 +95,21 @@ typedef enum InstrumentOption
  *
  * In a query context use QueryInstrumentation instead, which handles aborts
  * using the resource owner logic.
+ *
+ * The buffer/WAL usage only ever describes the activity of this process.
+ * What a parallel query leader imports from its workers is kept apart, on the
+ * statement-level QueryInstrumentation entries (see InstrAccumParallelQuery),
+ * so that the session totals in instr_top never include it.
  */
 typedef struct Instrumentation
 {
 	/* Parameters set at creation: */
 	bool		need_timer;		/* true if we need timer data */
-	bool		need_stack;		/* true if we need WAL/buffer usage data */
+	bool		need_stack;		/* true if we need WAL/buffer usage data, i.e.
+								 * the entry goes on the stack while running
+								 * (always set for query entries) */
+	bool		nested_workers; /* true if nested_worker_usage is wanted, see
+								 * below */
 	/* Internal state keeping: */
 	bool		on_stack;		/* true if currently on instr_stack */
 	instr_time	starttime;		/* start time of last InstrStart */
@@ -98,6 +117,13 @@ typedef struct Instrumentation
 	instr_time	total;			/* total runtime */
 	BufferUsage bufusage;		/* total buffer usage */
 	WalUsage	walusage;		/* total WAL usage */
+
+	/*
+	 * Display only: what the parallel workers launched by statements this
+	 * entry ran did, see InstrAddNestedWorkerUsage.  Only used if
+	 * nested_workers is set, and only allocated once there is such usage.
+	 */
+	InstrUsage *nested_worker_usage;
 } Instrumentation;
 
 /*
@@ -136,6 +162,9 @@ typedef struct QueryInstrumentation
 	/* Original instrument_options flags used to create this instrumentation */
 	int			instrument_options;
 
+	/* Usage imported from parallel workers, see InstrQueryAddWorkerUsage */
+	InstrUsage	worker_usage;
+
 	/* total computed and passed on, see InstrQueryPassOnUsage */
 	bool		finalized;
 
@@ -143,8 +172,16 @@ typedef struct QueryInstrumentation
 	struct ResourceOwnerData *owner;
 
 	bool		started;		/* InstrQueryStart has been called */
+	bool		has_worker_usage;	/* anything in worker_usage? */
 	bool		in_context;		/* entry is allocated in instr_cxt, see
 								 * InstrQueryAllocInContext */
+
+	/*
+	 * While running: the query entry that was innermost before, and this
+	 * entry's position on the stack
+	 */
+	struct QueryInstrumentation *parent_query;
+	int			stack_pos;
 
 	/*
 	 * Memory context for the child entries, created on first use (see
@@ -172,6 +209,7 @@ typedef struct NodeInstrumentation
 	Instrumentation instr;
 	/* Parameters set at node creation: */
 	bool		async_mode;		/* true if node is in async mode */
+
 	/* Info about current plan cycle: */
 	bool		running;		/* true if we've completed first tuple */
 	instr_time	counter;		/* accumulated runtime for this node */
@@ -188,7 +226,10 @@ typedef struct NodeInstrumentation
 
 /*
  * Care must be taken with any pointers contained within this struct, as this
- * gets copied across processes during parallel query execution.
+ * gets copied across processes during parallel query execution.  The entries
+ * are only ever filled through InstrAggNode, which copies the counters but
+ * not the nested_worker_usage pointer, so that stays NULL in every copy
+ * and must never be dereferenced on one.
  */
 typedef struct WorkerNodeInstrumentation
 {
@@ -216,6 +257,9 @@ typedef struct InstrStackState
 
 	Instrumentation **entries;	/* dynamic array of pointers */
 	Instrumentation *current;	/* top of stack, or &instr_top when empty */
+
+	/* innermost running query entry, or NULL; see InstrQueryCurrent */
+	struct QueryInstrumentation *current_query;
 } InstrStackState;
 
 extern PGDLLIMPORT WalUsage pgWalUsage;
@@ -226,8 +270,10 @@ extern PGDLLIMPORT WalUsage pgWalUsage;
  * rather when the current stack entry gets accumulated which typically happens
  * at query end.
  *
- * In a parallel query leader this also includes the usage reported back by
- * parallel workers, since that gets accumulated into the leader's stack.
+ * It only ever describes this process' own activity, which is what the
+ * cumulative statistics system reports.  Usage imported from parallel workers
+ * stays on the statement-level query entries (see InstrAccumParallelQuery)
+ * and never reaches it.
  */
 extern PGDLLIMPORT Instrumentation instr_top;
 
@@ -300,6 +346,7 @@ extern void InstrQueryStop(QueryInstrumentation *instr);
 extern void InstrQueryStopFinalize(QueryInstrumentation *instr);
 extern void InstrTotalUsage(const QueryInstrumentation *qinstr,
 							BufferUsage *bufusage, WalUsage *walusage);
+extern QueryInstrumentation *InstrQueryCurrent(void);
 
 pg_nodiscard extern QueryInstrumentation *InstrStartParallelQuery(void);
 extern void InstrEndParallelQuery(QueryInstrumentation *qinstr, BufferUsage *bufusage, WalUsage *walusage);
