@@ -27,7 +27,6 @@
 
 static void InstrQueryPassOnUsage(QueryInstrumentation *qinstr);
 
-WalUsage	pgWalUsage;
 Instrumentation instr_top;
 InstrStackState instr_stack = {
 	.stack_space = 0,
@@ -226,6 +225,26 @@ InstrStopFinalizeInternal(QueryInstrumentation *qinstr, bool allow_stopped)
 		/* Not running; this reports the misuse */
 		InstrStopTimer(instr, &instr->total);
 	}
+}
+
+/*
+ * Finalize whatever is still on the stack into instr_top, at process exit.
+ * This is for entries a FATAL error left behind, see "Abort Safety" in
+ * README.instrument.
+ */
+void
+InstrStackFinalizeAll(void)
+{
+	/*
+	 * Finalizing a query entry pops whatever is above it, which can only be
+	 * child entries, whose counters are part of its total.
+	 */
+	while (instr_stack.current_query != NULL)
+		InstrQueryFinish(instr_stack.current_query, true);
+
+	/* Nothing else is expected to be left, but make sure of it */
+	instr_stack.stack_size = 0;
+	instr_stack.current = &instr_top;
 }
 
 /* Query instrumentation handling */
