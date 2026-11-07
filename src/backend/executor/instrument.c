@@ -25,6 +25,8 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 
+static void InstrPassOnUsage(Instrumentation *instr);
+
 WalUsage	pgWalUsage;
 BaseInstrumentation instr_top;
 InstrStackState instr_stack = {
@@ -32,6 +34,7 @@ InstrStackState instr_stack = {
 	.stack_size = 0,
 	.entries = NULL,
 	.current = &instr_top,
+	.current_instr = NULL,
 };
 
 void
@@ -136,14 +139,17 @@ InstrStopBase(BaseInstrumentation *instr)
 
 static void InstrFinish(Instrumentation *instr, bool allow_stopped);
 static void InstrRelease(Instrumentation *instr);
+static void InstrPassOnWorkerUsage(Instrumentation *instr);
 static MemoryContext InstrGetContext(Instrumentation *instr);
 static void InstrRememberChild(Instrumentation *parent,
 							   BaseInstrumentation *child);
 
 /*
  * Pop the entries above stack position 'idx', innermost first.  These belong
- * to code that has been (or is being) abandoned due to an error.  See "Abort
- * Safety" in README.instrument.
+ * to code that has been (or is being) abandoned due to an error.  Running
+ * Instrumentations among them pass on their totals right here, while the entry
+ * each of them accumulates to is still right below it; other entries are
+ * simply popped.  See "Abort Safety" in README.instrument.
  */
 static void
 InstrUnwindStack(int idx)
@@ -151,10 +157,16 @@ InstrUnwindStack(int idx)
 	while (instr_stack.stack_size > idx + 1)
 	{
 		int			top = instr_stack.stack_size - 1;
+		Instrumentation *instr = instr_stack.current_instr;
 
-		instr_stack.entries[top]->on_stack = false;
-		instr_stack.stack_size--;
-		instr_stack.current = instr_stack.entries[top - 1];
+		if (instr != NULL && instr->stack_pos == top)
+			InstrFinish(instr, false);
+		else
+		{
+			instr_stack.entries[top]->on_stack = false;
+			instr_stack.stack_size--;
+			instr_stack.current = instr_stack.entries[top - 1];
+		}
 	}
 }
 
@@ -200,6 +212,9 @@ InstrStopFinalizeBase(BaseInstrumentation *instr, bool allow_stopped)
  * the counters of its child entries to its own, and pass it on to the entry
  * that is now current.  The child entries themselves are left alone.
  *
+ * What parallel workers did on the statement's behalf is passed on
+ * separately, see InstrPassOnWorkerUsage.
+ *
  * This is only ever done once for an entry, however often it is finalized.
  * The entry must have been popped off the stack.  See "Statement Totals" in
  * README.instrument.
@@ -207,9 +222,6 @@ InstrStopFinalizeBase(BaseInstrumentation *instr, bool allow_stopped)
 static void
 InstrPassOnUsage(Instrumentation *instr)
 {
-	if (!instr->instr.need_stack)
-		return;
-
 	Assert(!instr->instr.on_stack);
 
 	if (instr->finalized)
@@ -224,6 +236,7 @@ InstrPassOnUsage(Instrumentation *instr)
 	}
 
 	InstrAccumStack(instr_stack.current, &instr->instr);
+	InstrPassOnWorkerUsage(instr);
 	instr->finalized = true;
 }
 
@@ -260,7 +273,8 @@ ResOwnerReleaseInstrumentation(Datum res)
 	/*
 	 * Ensure the stack is reset as expected, and pass on the entry's total.
 	 * The entry stays registered until it is released, so it may well not be
-	 * running at this point, or have been finalized already.
+	 * running at this point, or have been finalized already, e.g. because an
+	 * outer entry popped it off the stack (see InstrUnwindStack).
 	 */
 	InstrFinish(instr, true);
 
@@ -325,7 +339,13 @@ InstrInit(Instrumentation *instr, int instrument_options)
 	instr->instrument_options = instrument_options;
 
 	InstrInitBase(&instr->instr, instrument_options);
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
+
+	/*
+	 * Instrumentations always go on the stack, regardless of the options, so
+	 * that the statement that is running can always be found (see
+	 * InstrCurrent).
+	 */
+	instr->instr.need_stack = true;
 }
 
 /*
@@ -428,13 +448,25 @@ InstrStart(Instrumentation *instr)
 	Assert(!instr->finalized);
 
 	InstrStartBase(&instr->instr);
+
+	/*
+	 * Become the innermost running Instrumentation, remembering the previous
+	 * one and where we are on the stack (see InstrUnwindStack).
+	 */
+	Assert(instr->instr.on_stack);
+	instr->parent_instr = instr_stack.current_instr;
+	instr->stack_pos = instr_stack.stack_size - 1;
+	instr_stack.current_instr = instr;
 }
 
 void
 InstrStop(Instrumentation *instr)
 {
+	Assert(instr_stack.current_instr == instr);
+
 	/* Nothing is passed on here, see InstrPassOnUsage */
 	InstrStopBase(&instr->instr);
+	instr_stack.current_instr = instr->parent_instr;
 }
 
 void
@@ -462,23 +494,52 @@ InstrStopFinalize(Instrumentation *instr)
 static void
 InstrFinish(Instrumentation *instr, bool allow_stopped)
 {
+	bool		running = instr->instr.on_stack;
+
 	InstrStopFinalizeBase(&instr->instr, allow_stopped);
+
+	/* Whatever ran within this entry has been popped, see InstrUnwindStack */
+	if (running)
+	{
+		Assert(instr_stack.current_instr == instr);
+		instr_stack.current_instr = instr->parent_instr;
+	}
 
 	InstrPassOnUsage(instr);
 }
 
 /*
- * Total buffer/WAL usage of a statement.  This is only complete once the
- * statement's entry has been finalized.
+ * Total buffer/WAL usage of a statement, including what was imported from
+ * parallel workers.  This is only complete once the statement's entry has
+ * been finalized.
  */
 void
 InstrTotalUsage(const Instrumentation *instr, BufferUsage *bufusage,
 				WalUsage *walusage)
 {
 	if (bufusage)
+	{
 		*bufusage = instr->instr.bufusage;
+		if (instr->has_worker_usage)
+			BufferUsageAdd(bufusage, &instr->worker_usage.bufusage);
+	}
 	if (walusage)
+	{
 		*walusage = instr->instr.walusage;
+		if (instr->has_worker_usage)
+			WalUsageAdd(walusage, &instr->worker_usage.walusage);
+	}
+}
+
+/*
+ * The innermost running Instrumentation, i.e. the entry of the innermost
+ * enclosing statement for which instrumentation was requested, or NULL if
+ * there is none.
+ */
+Instrumentation *
+InstrCurrent(void)
+{
+	return instr_stack.current_instr;
 }
 
 /*
@@ -550,58 +611,119 @@ void
 InstrEndParallelQuery(Instrumentation *instr, BufferUsage *bufusage, WalUsage *walusage)
 {
 	InstrStopFinalize(instr);
-	InstrTotalUsage(instr, bufusage, walusage);
+	memcpy(bufusage, &instr->instr.bufusage, sizeof(BufferUsage));
+	memcpy(walusage, &instr->instr.walusage, sizeof(WalUsage));
 	InstrFree(instr);
 }
 
 /*
- * Accumulate work done by parallel workers in the leader's stats, for a
- * statement that has no Instrumentation of its own (see InstrAddWorkerUsage
- * otherwise).
+ * Add what parallel workers did to the worker part of an Instrumentation,
+ * which is kept apart from the entry's own counters, see "Parallel Query" in
+ * README.instrument.
+ */
+static void
+InstrAddToWorkerPart(Instrumentation *instr,
+					 const BufferUsage *bufusage,
+					 const WalUsage *walusage)
+{
+	BufferUsageAdd(&instr->worker_usage.bufusage, bufusage);
+	WalUsageAdd(&instr->worker_usage.walusage, walusage);
+	instr->has_worker_usage = true;
+}
+
+/*
+ * Add what the workers of a nested statement did to the display-only worker
+ * part of the entry that ran the statement, if it keeps one (see
+ * BaseInstrumentation.nested_worker_usage), allocating it on first
+ * use.  'owner' is the Instrumentation the entry is a child of.
+ */
+static void
+InstrAddNestedWorkerUsage(BaseInstrumentation *entry, Instrumentation *owner,
+						  const BufferUsage *bufusage,
+						  const WalUsage *walusage)
+{
+	if (!entry->nested_workers)
+		return;
+
+	if (entry->nested_worker_usage == NULL)
+	{
+		Assert(owner != NULL);
+		entry->nested_worker_usage =
+			MemoryContextAllocZero(InstrGetContext(owner),
+								   sizeof(InstrUsage));
+	}
+
+	BufferUsageAdd(&entry->nested_worker_usage->bufusage, bufusage);
+	WalUsageAdd(&entry->nested_worker_usage->walusage, walusage);
+}
+
+/*
+ * Pass the worker part of an Instrumentation that is being finalized on to the
+ * statement it is nested in, i.e. the innermost running Instrumentation, and
+ * to the display-only worker part of the entry that ran it.  Without an
+ * enclosing statement, nobody is interested in the usage.
  *
- * The usage goes to whatever entry is current on the stack, e.g. the plan
- * node of an enclosing statement that ran this one through a function, like
- * the statement's own activity, and the WAL usage also to pgWalUsage.
+ * The entry must have been popped off the stack, and must no longer be the
+ * innermost running Instrumentation.
+ */
+static void
+InstrPassOnWorkerUsage(Instrumentation *instr)
+{
+	Instrumentation *parent = instr_stack.current_instr;
+
+	/* Common case: no parallel workers were involved */
+	if (!instr->has_worker_usage || parent == NULL)
+		return;
+
+	Assert(parent != instr);
+
+	InstrAddToWorkerPart(parent, &instr->worker_usage.bufusage,
+						 &instr->worker_usage.walusage);
+	InstrAddNestedWorkerUsage(instr_stack.current, parent,
+							  &instr->worker_usage.bufusage,
+							  &instr->worker_usage.walusage);
+}
+
+/*
+ * Import what parallel workers did on behalf of a statement that has no
+ * Instrumentation of its own, or of a parallel index build or vacuum.
+ *
+ * The usage goes to the innermost running Instrumentation (InstrCurrent),
+ * and to the display-only worker part of the current entry, i.e. what ran the
+ * nested statement.  Without a running Instrumentation, nobody is interested.
  */
 void
 InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 {
-	WalUsageAdd(&pgWalUsage, walusage);
+	Instrumentation *instr = InstrCurrent();
 
-	BufferUsageAdd(&instr_stack.current->bufusage, bufusage);
-	WalUsageAdd(&instr_stack.current->walusage, walusage);
+	if (instr == NULL)
+		return;
+
+	/* The current entry, if it keeps a worker part, belongs to instr */
+	InstrAddNestedWorkerUsage(instr_stack.current, instr, bufusage, walusage);
+
+	InstrAddToWorkerPart(instr, bufusage, walusage);
 }
 
 /*
- * Accumulate work done by the parallel workers of a statement into its
+ * Import what the parallel workers of a statement did into its
  * Instrumentation.
  *
- * The totals each worker reports cover everything it did, including its plan
- * nodes, whose per-node statistics the leader retrieves for EXPLAIN only (see
- * ExecParallelRetrieveInstrumentation).  The usage goes to the
- * Instrumentation's own counters, and the WAL usage also to pgWalUsage.  It
- * does not go to the current stack entry: while the workers are shut down,
- * that is typically the Gather node, whose numbers EXPLAIN would then show the
- * workers' plan node activity in twice, once through these totals and once
- * through the per-node statistics of the nodes below it.
- *
- * An entry that does not track buffer/WAL usage is not on the stack, and
- * nothing passes on its counters, so the usage goes to the current entry
- * instead, as for a statement without an entry of its own.
+ * Nothing is attributed to a plan node of the statement itself: the leader
+ * shows what the workers did on each node from the per-worker copies it
+ * retrieves (see ExecParallelRetrieveInstrumentation).
  */
 void
 InstrAddWorkerUsage(Instrumentation *instr,
 					const BufferUsage *bufusage, const WalUsage *walusage)
 {
-	BaseInstrumentation *target = instr->instr.need_stack
-		? &instr->instr
-		: instr_stack.current;
+	if (instr == NULL)
+		return;
 
-	WalUsageAdd(&pgWalUsage, walusage);
-
-	BufferUsageAdd(&target->bufusage, bufusage);
-	WalUsageAdd(&target->walusage, walusage);
+	InstrAddToWorkerPart(instr, bufusage, walusage);
 }
+
 
 /* Node instrumentation handling */
 
@@ -614,6 +736,9 @@ InstrAllocNode(Instrumentation *parent, int instrument_options,
 	NodeInstrumentation *instr = MemoryContextAlloc(instr_cxt, sizeof(NodeInstrumentation));
 
 	InstrInitNode(instr, instrument_options, async_mode);
+
+	/* see BaseInstrumentation.nested_worker_usage */
+	instr->instr.nested_workers = instr->instr.need_stack;
 
 	InstrRememberChild(parent, &instr->instr);
 

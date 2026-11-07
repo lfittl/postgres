@@ -1359,6 +1359,7 @@ InjectionPointsCtl
 InlineCodeBlock
 InsertStmt
 InstrStackState
+InstrUsage
 Instrumentation
 Int128AggState
 Int8TransTypeData
