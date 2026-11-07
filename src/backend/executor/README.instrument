@@ -168,6 +168,12 @@ There is no way to clean up after an entry that is neither a query entry nor
 the child of one, so everything that goes on the stack must be one of the
 two.
 
+A FATAL error exits the process without unwinding the C stack, so PG_FINALLY
+blocks never run.  The transaction abort still releases the entries that
+resource owners are responsible for, along with what is above them.  The
+query entries left on the stack after that are finalized right before the
+session totals are reported for the last time, so that these are complete.
+
 
 Memory
 ------
@@ -223,6 +229,10 @@ Since plan node counters never receive worker usage, a plan node keeps a
 separate worker part for display, which receives what the workers of
 statements it ran did.  A query's own workers show on the nodes they ran
 instead, through their per-node statistics.
+
+As a result, a process' session entry describes exactly what that process
+did, in a worker also after an error, and the cumulative statistics system
+can report it as is.
 
 
 Rules
