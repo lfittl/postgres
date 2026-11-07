@@ -27,7 +27,6 @@
 
 static void InstrQueryPassOnUsage(QueryInstrumentation *qinstr);
 
-WalUsage	pgWalUsage;
 Instrumentation instr_top;
 InstrStackState instr_stack = {
 	.stack_space = 0,
@@ -222,6 +221,31 @@ InstrStopFinalize(Instrumentation *instr)
 	 * that callers get a complete picture of activity, even after an abort.
 	 */
 	InstrAccumStack(instr_stack.current, instr);
+}
+
+/*
+ * Finalize whatever is still on the stack into instr_top, at process exit.
+ * This is for entries a FATAL error left behind, see "Abort Safety" in
+ * README.instrument.
+ */
+void
+InstrStackFinalizeAll(void)
+{
+	while (instr_stack.stack_size > 0)
+	{
+		int			top = instr_stack.stack_size - 1;
+		QueryInstrumentation *qinstr = instr_stack.current_query;
+
+		if (qinstr != NULL && qinstr->stack_pos == top)
+			InstrQueryFinish(qinstr, true);
+		else
+		{
+			Instrumentation *instr = instr_stack.entries[top];
+
+			InstrStopFinalizeInternal(instr, true);
+			InstrAccumStack(instr_stack.current, instr);
+		}
+	}
 }
 
 /* Query instrumentation handling */
