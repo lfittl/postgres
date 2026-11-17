@@ -34,6 +34,12 @@ Instrumentation        The entry for a statement (a query or a utility command)
 NodeInstrumentation    A child entry with per-plan-node statistics (tuple
                        counts, loops, startup time, etc.).
 
+TriggerInstrumentation A child entry per trigger, counting its firings.  Its
+                       buffer/WAL usage, including that of parallel workers
+                       launched by statements it ran, is shown with the
+                       trigger, and is not included in the plan node that
+                       fired it.
+
 Other code can register child entries with an Instrumentation as well, to
 measure a part of its execution separately.
 
@@ -225,8 +231,9 @@ Rules
 * Only register entries that describe this process' activity as children,
   never copies of what other processes measured.
 
-* Allocate child entries with InstrAllocNode or InstrAllocChild, which place
-  them in their Instrumentation's memory context.
+* Allocate child entries with InstrAllocNode, InstrAllocTrigger or
+  InstrAllocChild, which place them in their Instrumentation's memory
+  context.
 
 * Never add what was imported from parallel workers to the counters of an
   entry that may go on the stack; it belongs in an Instrumentation's worker
