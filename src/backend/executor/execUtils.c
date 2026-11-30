@@ -151,6 +151,7 @@ CreateExecutorState(void)
 
 	estate->es_top_eflags = 0;
 	estate->es_instrument = 0;
+	estate->es_query_instr = NULL;
 	estate->es_finished = false;
 
 	estate->es_exprcontexts = NIL;
@@ -229,7 +230,8 @@ FreeExecutorState(EState *estate)
 
 	/*
 	 * Free the per-query memory context, thereby releasing all working
-	 * memory, including the EState node itself.
+	 * memory, including the EState node itself.  The query's instrumentation
+	 * is not part of it, see InstrAlloc.
 	 */
 	MemoryContextDelete(estate->es_query_cxt);
 }
@@ -1436,8 +1438,9 @@ ExecGetExtraUpdatedCols(ResultRelInfo *relinfo, EState *estate)
 /*
  * Return columns being updated, including generated columns
  *
- * The bitmap is allocated in per-tuple memory context. It's up to the caller to
- * copy it into a different context with the appropriate lifespan, if needed.
+ * The bitmap is allocated in per-tuple memory context. It's up to the caller
+ * to copy it into a different context with the appropriate lifespan, if
+ * needed.
  */
 Bitmapset *
 ExecGetAllUpdatedCols(ResultRelInfo *relinfo, EState *estate)

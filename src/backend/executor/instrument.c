@@ -21,15 +21,52 @@
 #include "nodes/execnodes.h"
 #include "portability/instr_time.h"
 #include "utils/guc_hooks.h"
+#include "utils/injection_point.h"
+#include "utils/memutils.h"
+#include "utils/resowner.h"
 
 BufferUsage pgBufferUsage;
 static BufferUsage save_pgBufferUsage;
 WalUsage	pgWalUsage;
 static WalUsage save_pgWalUsage;
+BaseInstrumentation instr_top;
+InstrStackState instr_stack = {
+	.stack_space = 0,
+	.stack_size = 0,
+	.entries = NULL,
+	.current = &instr_top,
+};
 
-static void BufferUsageAdd(BufferUsage *dst, const BufferUsage *add);
-static void WalUsageAdd(WalUsage *dst, WalUsage *add);
+void
+InstrStackGrow(void)
+{
+	int			space = instr_stack.stack_space;
 
+	Assert(instr_stack.stack_size >= instr_stack.stack_space);
+
+	/*
+	 * Growing the stack is the only part of pushing an entry that can fail,
+	 * so this allows testing that an entry is cleaned up correctly when it
+	 * could not be pushed.
+	 */
+	INJECTION_POINT("instrumentation-stack-grow", NULL);
+
+	if (instr_stack.entries == NULL)
+	{
+		space = 10;				/* Allocate sufficient initial space for
+								 * typical activity */
+		instr_stack.entries = MemoryContextAlloc(TopMemoryContext,
+												 sizeof(BaseInstrumentation *) * space);
+	}
+	else
+	{
+		space *= 2;
+		instr_stack.entries = repalloc_array(instr_stack.entries, BaseInstrumentation *, space);
+	}
+
+	/* Update stack space after allocation succeeded to protect against OOMs */
+	instr_stack.stack_space = space;
+}
 
 /* General purpose instrumentation handling */
 BaseInstrumentation *
@@ -49,8 +86,23 @@ InstrInitBase(BaseInstrumentation *instr, int instrument_options)
 	instr->need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
 }
 
-inline void
-InstrStartBase(BaseInstrumentation *instr)
+static inline bool
+InstrNeedStack(int instrument_options)
+{
+	return (instrument_options & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
+}
+
+/*
+ * Common part of InstrStartBase and InstrStartNode: start the timer, and enter
+ * the entry onto the instrumentation stack.
+ *
+ * The snapshot-based diffing (see struct comment in instrument.h) lives only
+ * in InstrStartBase: node instrumentation never measures that way, so keeping
+ * the checks out of here keeps them out of the per-tuple ExecProcNodeInstr
+ * path.
+ */
+static inline void
+InstrStartCommon(BaseInstrumentation *instr)
 {
 	if (instr->need_timer)
 	{
@@ -60,17 +112,30 @@ InstrStartBase(BaseInstrumentation *instr)
 			INSTR_TIME_SET_CURRENT_FAST(instr->starttime);
 	}
 
-	/* save buffer usage totals at start, if needed */
-	if (instr->need_bufusage)
-		instr->bufusage_start = pgBufferUsage;
+	if (instr->need_stack)
+		InstrPushStack(instr);
+}
 
-	if (instr->need_walusage)
-		instr->walusage_start = pgWalUsage;
+inline void
+InstrStartBase(BaseInstrumentation *instr)
+{
+	InstrStartCommon(instr);
+
+	if (!instr->need_stack)
+	{
+		/* save buffer usage totals at start, if needed */
+		if (instr->need_bufusage)
+			instr->bufusage_start = pgBufferUsage;
+
+		if (instr->need_walusage)
+			instr->walusage_start = pgWalUsage;
+	}
 }
 
 /*
  * Helper for InstrStopBase() and InstrStopNode(), to avoid code duplication
- * despite slightly different needs about how time is accumulated.
+ * despite slightly different needs about how time is accumulated.  Like
+ * InstrStartCommon, this omits the snapshot-based diffing.
  */
 static inline void
 InstrStopCommon(BaseInstrumentation *instr, instr_time *accum_time)
@@ -89,31 +154,389 @@ InstrStopCommon(BaseInstrumentation *instr, instr_time *accum_time)
 		INSTR_TIME_SET_ZERO(instr->starttime);
 	}
 
-	/* Add delta of buffer usage since InstrStartBase to the totals */
-	if (instr->need_bufusage)
-		BufferUsageAccumDiff(&instr->bufusage,
-							 &pgBufferUsage, &instr->bufusage_start);
-
-	if (instr->need_walusage)
-		WalUsageAccumDiff(&instr->walusage,
-						  &pgWalUsage, &instr->walusage_start);
+	/* pop the stack, unless unwinding the stack already did */
+	if (instr->on_stack)
+		InstrPopStack(instr);
 }
 
 void
 InstrStopBase(BaseInstrumentation *instr)
 {
 	InstrStopCommon(instr, &instr->total);
+
+	if (!instr->need_stack)
+	{
+		/* Add delta of buffer usage since InstrStartBase to the totals */
+		if (instr->need_bufusage)
+			BufferUsageAccumDiff(&instr->bufusage,
+								 &pgBufferUsage, &instr->bufusage_start);
+
+		if (instr->need_walusage)
+			WalUsageAccumDiff(&instr->walusage,
+							  &pgWalUsage, &instr->walusage_start);
+	}
+}
+
+static void InstrFinish(Instrumentation *instr, bool allow_stopped);
+static void InstrRelease(Instrumentation *instr);
+static MemoryContext InstrGetContext(Instrumentation *instr);
+static void InstrRememberChild(Instrumentation *parent,
+							   BaseInstrumentation *child);
+
+/*
+ * Pop the entries above stack position 'idx', innermost first.  These belong
+ * to code that has been (or is being) abandoned due to an error.  See "Abort
+ * Safety" in README.instrument.
+ */
+static void
+InstrUnwindStack(int idx)
+{
+	while (instr_stack.stack_size > idx + 1)
+	{
+		int			top = instr_stack.stack_size - 1;
+
+		instr_stack.entries[top]->on_stack = false;
+		instr_stack.stack_size--;
+		instr_stack.current = instr_stack.entries[top - 1];
+	}
+}
+
+/*
+ * Workhorse for finalizing an entry, normally and in the abort cleanup: pops
+ * the entry off the stack, along with whatever is still above it, and stops
+ * it.  Accumulating it to its parent is left to the caller.
+ *
+ * If 'allow_stopped' is set, the entry may already have been stopped, as an
+ * Instrumentation is between two fetches from a cursor.
+ */
+static void
+InstrStopFinalizeBase(BaseInstrumentation *instr, bool allow_stopped)
+{
+	if (instr->on_stack)
+	{
+		int			idx = -1;
+
+		for (int i = instr_stack.stack_size - 1; i >= 0; i--)
+		{
+			if (instr_stack.entries[i] == instr)
+			{
+				idx = i;
+				break;
+			}
+		}
+
+		if (idx < 0)
+			elog(ERROR, "instrumentation entry not found on stack");
+
+		InstrUnwindStack(idx);
+	}
+
+	if (!(allow_stopped && instr->need_timer &&
+		  INSTR_TIME_IS_ZERO(instr->starttime)))
+		InstrStopBase(instr);
+}
+
+/* Query instrumentation handling */
+
+/*
+ * Compute the total of an Instrumentation that is being finalized, by adding
+ * the counters of its child entries to its own, and pass it on to the entry
+ * that is now current.  The child entries themselves are left alone.
+ *
+ * This is only ever done once for an entry, however often it is finalized.
+ * The entry must have been popped off the stack.  See "Statement Totals" in
+ * README.instrument.
+ */
+static void
+InstrPassOnUsage(Instrumentation *instr)
+{
+	if (!instr->instr.need_stack)
+		return;
+
+	Assert(!instr->instr.on_stack);
+
+	if (instr->finalized)
+		return;
+
+	for (int i = 0; i < instr->nchildren; i++)
+	{
+		const BaseInstrumentation *child = instr->children[i];
+
+		BufferUsageAdd(&instr->instr.bufusage, &child->bufusage);
+		WalUsageAdd(&instr->instr.walusage, &child->walusage);
+	}
+
+	InstrAccumStack(instr_stack.current, &instr->instr);
+	instr->finalized = true;
+}
+
+/*
+ * Use ResourceOwner mechanism to correctly reset instr_stack on abort.
+ */
+static void ResOwnerReleaseInstrumentation(Datum res);
+static const ResourceOwnerDesc instrumentation_resowner_desc =
+{
+	.name = "instrumentation",
+	.release_phase = RESOURCE_RELEASE_AFTER_LOCKS,
+	.release_priority = RELEASE_PRIO_INSTRUMENTATION,
+	.ReleaseResource = ResOwnerReleaseInstrumentation,
+	.DebugPrint = NULL,			/* default message is fine */
+};
+
+static inline void
+ResourceOwnerRememberInstrumentation(ResourceOwner owner, Instrumentation *instr)
+{
+	ResourceOwnerRemember(owner, PointerGetDatum(instr), &instrumentation_resowner_desc);
+}
+
+static inline void
+ResourceOwnerForgetInstrumentation(ResourceOwner owner, Instrumentation *instr)
+{
+	ResourceOwnerForget(owner, PointerGetDatum(instr), &instrumentation_resowner_desc);
+}
+
+static void
+ResOwnerReleaseInstrumentation(Datum res)
+{
+	Instrumentation *instr = (Instrumentation *) DatumGetPointer(res);
+
+	/*
+	 * Ensure the stack is reset as expected, and pass on the entry's total.
+	 * The entry stays registered until it is released, so it may well not be
+	 * running at this point, or have been finalized already.
+	 */
+	InstrFinish(instr, true);
+
+	InstrRelease(instr);
+}
+
+/*
+ * Free an Instrumentation that a resource owner was responsible for, along
+ * with all child allocations.
+ */
+static void
+InstrRelease(Instrumentation *instr)
+{
+	MemoryContext instr_cxt = instr->instr_cxt;
+
+	pfree(instr);
+
+	if (instr_cxt != NULL)
+		MemoryContextDelete(instr_cxt);
+}
+
+/*
+ * Allocate an Instrumentation, to be released with InstrFree.
+ *
+ * The entry is handed to the current ResourceOwner right away, which releases
+ * it on abort.  See "Memory" in README.instrument.
+ */
+Instrumentation *
+InstrAlloc(int instrument_options)
+{
+	Instrumentation *instr;
+
+	Assert(CurrentResourceOwner != NULL);
+
+	/* Make sure we can't fail between allocating and registering the entry */
+	ResourceOwnerEnlarge(CurrentResourceOwner);
+
+	instr = MemoryContextAllocZero(TopMemoryContext, sizeof(Instrumentation));
+	instr->instrument_options = instrument_options;
+
+	InstrInitBase(&instr->instr, instrument_options);
+	instr->instr.need_stack = InstrNeedStack(instrument_options);
+
+	instr->owner = CurrentResourceOwner;
+	ResourceOwnerRememberInstrumentation(instr->owner, instr);
+
+	return instr;
+}
+
+/*
+ * Release an Instrumentation from InstrAlloc, along with all child
+ * allocations, once nobody needs to read them anymore.
+ */
+void
+InstrFree(Instrumentation *instr)
+{
+	/* Make sure nothing is lost if the caller did not finalize the entry */
+	InstrFinish(instr, true);
+
+	ResourceOwnerForgetInstrumentation(instr->owner, instr);
+	InstrRelease(instr);
+}
+
+/*
+ * The memory context that the child entries of an Instrumentation must be
+ * allocated in, which is created on first use.
+ */
+static MemoryContext
+InstrGetContext(Instrumentation *instr)
+{
+	/*
+	 * The entry is registered with a resource owner already, so the context
+	 * can go below TopMemoryContext right away.
+	 */
+	if (instr->instr_cxt == NULL)
+		instr->instr_cxt = AllocSetContextCreate(TopMemoryContext,
+												 "Instrumentation",
+												 ALLOCSET_SMALL_SIZES);
+
+	return instr->instr_cxt;
+}
+
+void
+InstrStart(Instrumentation *instr)
+{
+	/* The children have been added to the totals, so it cannot run again */
+	Assert(!instr->finalized);
+
+	InstrStartBase(&instr->instr);
+}
+
+void
+InstrStop(Instrumentation *instr)
+{
+	/* Nothing is passed on here, see InstrPassOnUsage */
+	InstrStopBase(&instr->instr);
+}
+
+void
+InstrStopFinalize(Instrumentation *instr)
+{
+	InstrFinish(instr, false);
+}
+
+/*
+ * Finalize an Instrumentation: pop it off the stack along with whatever is
+ * still above it, if it is running, and pass on its total, unless that was
+ * done. See InstrStopFinalizeBase for 'allow_stopped'.
+ */
+static void
+InstrFinish(Instrumentation *instr, bool allow_stopped)
+{
+	InstrStopFinalizeBase(&instr->instr, allow_stopped);
+
+	InstrPassOnUsage(instr);
+}
+
+/*
+ * Register a child entry with its Instrumentation, whose total will include
+ * it. The child must be allocated in the Instrumentation's memory context (see
+ * InstrGetContext), and describe this process' activity.
+ */
+static void
+InstrRememberChild(Instrumentation *parent, BaseInstrumentation *child)
+{
+	if (!child->need_stack)
+		return;
+
+	if (parent->nchildren >= parent->children_space)
+	{
+		if (parent->children == NULL)
+		{
+			parent->children_space = 16;
+			parent->children = MemoryContextAlloc(InstrGetContext(parent),
+												  parent->children_space * sizeof(BaseInstrumentation *));
+		}
+		else
+		{
+			parent->children_space *= 2;
+			parent->children = repalloc(parent->children,
+										parent->children_space * sizeof(BaseInstrumentation *));
+		}
+	}
+
+	parent->children[parent->nchildren++] = child;
+}
+
+/* note current values during parallel executor startup */
+void
+InstrStartParallelQuery(void)
+{
+	save_pgBufferUsage = pgBufferUsage;
+	save_pgWalUsage = pgWalUsage;
+}
+
+/*
+ * Report usage after parallel executor shutdown.  The totals include what the
+ * worker's plan nodes did, since the global counters are kept updated
+ * alongside the instrumentation stack.
+ */
+void
+InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
+{
+	memset(bufusage, 0, sizeof(BufferUsage));
+	BufferUsageAccumDiff(bufusage, &pgBufferUsage, &save_pgBufferUsage);
+	memset(walusage, 0, sizeof(WalUsage));
+	WalUsageAccumDiff(walusage, &pgWalUsage, &save_pgWalUsage);
+}
+
+/*
+ * Accumulate work done by parallel workers in the leader's stats, for a
+ * statement that has no Instrumentation of its own (see InstrAddWorkerUsage
+ * otherwise).
+ *
+ * The usage goes to the global counters, and to whatever entry is current on
+ * the stack, e.g. the plan node of an enclosing statement that ran this one
+ * through a function, like the statement's own activity.
+ */
+void
+InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
+{
+	BufferUsageAdd(&pgBufferUsage, bufusage);
+	WalUsageAdd(&pgWalUsage, walusage);
+
+	BufferUsageAdd(&instr_stack.current->bufusage, bufusage);
+	WalUsageAdd(&instr_stack.current->walusage, walusage);
+}
+
+/*
+ * Accumulate work done by the parallel workers of a statement into its
+ * Instrumentation.
+ *
+ * The totals each worker reports cover everything it did, including its plan
+ * nodes, whose per-node statistics the leader retrieves for EXPLAIN only (see
+ * ExecParallelRetrieveInstrumentation).  The usage goes to the global
+ * counters, and to the Instrumentation's own counters rather than the current
+ * stack entry: while the workers are shut down, that is typically the Gather
+ * node, whose numbers EXPLAIN would then show the workers' plan node activity
+ * in twice, once through these totals and once through the per-node
+ * statistics of the nodes below it.
+ *
+ * An entry that does not track buffer/WAL usage is not on the stack, and
+ * nothing passes on its counters, so the usage goes to the current entry
+ * instead, as for a statement without an entry of its own.
+ */
+void
+InstrAddWorkerUsage(Instrumentation *instr,
+					const BufferUsage *bufusage, const WalUsage *walusage)
+{
+	BaseInstrumentation *target = instr->instr.need_stack
+		? &instr->instr
+		: instr_stack.current;
+
+	BufferUsageAdd(&pgBufferUsage, bufusage);
+	WalUsageAdd(&pgWalUsage, walusage);
+
+	BufferUsageAdd(&target->bufusage, bufusage);
+	WalUsageAdd(&target->walusage, walusage);
 }
 
 /* Node instrumentation handling */
 
 /* Allocate new node instrumentation structure */
 NodeInstrumentation *
-InstrAllocNode(int instrument_options, bool async_mode)
+InstrAllocNode(Instrumentation *parent, int instrument_options,
+			   bool async_mode)
 {
-	NodeInstrumentation *instr = palloc_object(NodeInstrumentation);
+	MemoryContext instr_cxt = InstrGetContext(parent);
+	NodeInstrumentation *instr = MemoryContextAlloc(instr_cxt, sizeof(NodeInstrumentation));
 
 	InstrInitNode(instr, instrument_options, async_mode);
+
+	InstrRememberChild(parent, &instr->instr);
 
 	return instr;
 }
@@ -124,6 +547,7 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 {
 	memset(instr, 0, sizeof(NodeInstrumentation));
 	InstrInitBase(&instr->instr, instrument_options);
+	instr->instr.need_stack = InstrNeedStack(instrument_options);
 	instr->async_mode = async_mode;
 }
 
@@ -131,8 +555,9 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 inline void
 InstrStartNode(NodeInstrumentation *instr)
 {
-	InstrStartBase(&instr->instr);
+	InstrStartCommon(&instr->instr);
 }
+
 
 /* Exit from a plan node */
 inline void
@@ -225,7 +650,8 @@ InstrEndLoop(NodeInstrumentation *instr)
 }
 
 /*
- * Aggregate instrumentation from parallel workers. Must be called after
+ * Aggregate node instrumentation, e.g. a parallel worker's stats into its
+ * shared memory slot, or for display purposes.  Must be called after
  * InstrEndLoop.
  */
 void
@@ -241,22 +667,31 @@ InstrAggNode(NodeInstrumentation *dst, NodeInstrumentation *add)
 	dst->nfiltered1 += add->nfiltered1;
 	dst->nfiltered2 += add->nfiltered2;
 
-	if (dst->instr.need_bufusage)
-		BufferUsageAdd(&dst->instr.bufusage, &add->instr.bufusage);
-
-	if (dst->instr.need_walusage)
-		WalUsageAdd(&dst->instr.walusage, &add->instr.walusage);
+	InstrAccumStack(&dst->instr, &add->instr);
 }
 
-/* Trigger instrumentation handling */
+/*
+ * Trigger instrumentation handling
+ *
+ * Only the time spent in a trigger and the number of times it fired are
+ * tracked per trigger.  A trigger has no stack entry of its own, so its
+ * buffer/WAL usage is recorded in whichever entry is current while it runs:
+ * the plan node that fired it for BEFORE and INSTEAD OF triggers, and the
+ * Instrumentation for AFTER triggers, which run once the plan has completed.
+ */
 TriggerInstrumentation *
 InstrAllocTrigger(int n, int instrument_options)
 {
 	TriggerInstrumentation *tginstr = palloc0_array(TriggerInstrumentation, n);
 	int			i;
 
+	/*
+	 * Only request timing: the buffer/WAL usage of a trigger is recorded in
+	 * whichever entry is current while it runs.
+	 */
 	for (i = 0; i < n; i++)
-		InstrInitBase(&tginstr[i].instr, instrument_options);
+		InstrInitBase(&tginstr[i].instr,
+					  instrument_options & INSTRUMENT_TIMER);
 
 	return tginstr;
 }
@@ -264,6 +699,8 @@ InstrAllocTrigger(int n, int instrument_options)
 void
 InstrStartTrigger(TriggerInstrumentation *tginstr)
 {
+	Assert(!tginstr->instr.need_stack);
+
 	InstrStartBase(&tginstr->instr);
 }
 
@@ -274,34 +711,21 @@ InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings)
 	tginstr->firings += firings;
 }
 
-/* note current values during parallel executor startup */
 void
-InstrStartParallelQuery(void)
+InstrAccumStack(BaseInstrumentation *dst, BaseInstrumentation *add)
 {
-	save_pgBufferUsage = pgBufferUsage;
-	save_pgWalUsage = pgWalUsage;
-}
+	Assert(dst != NULL);
+	Assert(add != NULL);
 
-/* report usage after parallel executor shutdown */
-void
-InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
-{
-	memset(bufusage, 0, sizeof(BufferUsage));
-	BufferUsageAccumDiff(bufusage, &pgBufferUsage, &save_pgBufferUsage);
-	memset(walusage, 0, sizeof(WalUsage));
-	WalUsageAccumDiff(walusage, &pgWalUsage, &save_pgWalUsage);
-}
+	if (!add->need_stack)
+		return;
 
-/* accumulate work done by workers in leader's stats */
-void
-InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
-{
-	BufferUsageAdd(&pgBufferUsage, bufusage);
-	WalUsageAdd(&pgWalUsage, walusage);
+	BufferUsageAdd(&dst->bufusage, &add->bufusage);
+	WalUsageAdd(&dst->walusage, &add->walusage);
 }
 
 /* dst += add */
-static void
+void
 BufferUsageAdd(BufferUsage *dst, const BufferUsage *add)
 {
 	dst->shared_blks_hit += add->shared_blks_hit;
@@ -353,8 +777,8 @@ BufferUsageAccumDiff(BufferUsage *dst,
 }
 
 /* helper functions for WAL usage accumulation */
-static inline void
-WalUsageAdd(WalUsage *dst, WalUsage *add)
+void
+WalUsageAdd(WalUsage *dst, const WalUsage *add)
 {
 	dst->wal_bytes += add->wal_bytes;
 	dst->wal_records += add->wal_records;
