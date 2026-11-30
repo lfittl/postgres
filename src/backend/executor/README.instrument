@@ -59,14 +59,8 @@ For example, while a query runs a Seq Scan below a NestLoop, the stack is:
 
 Entries are pushed when they start and popped when they stop.  Only entries
 that track buffer or WAL usage go on the stack; time is measured
-independently of it.
-
-Plain BaseInstrumentation entries still take snapshots of the global counters
-pgBufferUsage and pgWalUsage instead, which are kept updated alongside the
-stack.  That includes query-level measurements such as QueryDesc->query_instr,
-which pg_stat_statements and auto_explain use, and measurements outside of
-the executor.  Only per-node instrumentation, as used by EXPLAIN ANALYZE,
-goes through the stack.
+independently of it.  Plain BaseInstrumentation entries, used outside of
+Instrumentations, still take snapshots of global counters instead.
 
 Plan node counters are thus exclusive of the nodes below: they only count
 what happened while the node itself was on top, which includes statements
@@ -85,20 +79,27 @@ adding the children's counters to the entry's own, which are then passed on
 to the entry that is current at that point, its parent.  The child entries
 themselves are left as they are.
 
-Only statements with per-node instrumentation have an Instrumentation.  A
-statement can be run in several steps: each FETCH from a cursor runs the
+A statement can be run in several steps: each FETCH from a cursor runs the
 cursor's query a bit further, with other statements running in between.
 Nothing is passed on when such a step ends, since summing the children each
-time would be expensive for a query with many plan nodes.  On the stack, the
-activity of all steps is therefore attributed to whatever is running when
-the statement ends.  Query-level measurements by snapshot are not affected.
+time would be expensive for a query with many plan nodes.  The activity of
+all steps is therefore attributed to whatever is running when the statement
+ends, typically the statement that closes the cursor, and is not part of the
+session totals before that.  If the cursor is only closed by the end of the
+transaction, no statement is running at that point, and the activity goes to
+the session totals alone.
 
 A statement run while another one executes, e.g. through SPI from a
 function, is a nested statement.  If it has an entry, passing on its total
 takes its activity to what ran it, typically a plan node of the enclosing
-statement.  Statements without per-node instrumentation have no entry: their
+statement.  Statements that nobody asked to instrument have no entry: their
 activity goes straight to the current entry while they run, with the same
 end result.
+
+Utility statements are measured by their consumer, e.g. pg_stat_statements,
+with an Instrumentation that lives in the consumer's stack frame rather than
+being tied to a resource owner, since the command may end the transaction
+while running.  The consumer must finalize it from a PG_FINALLY block.
 
 
 Abort Safety
@@ -141,12 +142,8 @@ Parallel Query
 
 Each parallel worker measures its own buffer and WAL activity during its
 part of the query, and reports the totals, which include what its plan nodes
-did, to the leader when it is done.  The leader adds them to the global
-counters, and on the stack to the entry of the statement that launched the
-workers, or, if it has none, to the current entry.  It never adds them to
-the current entry if the statement has an entry: while the workers are shut
-down, that is typically the Gather node, whose numbers would then include
-the workers' plan node activity twice.  When per-node instrumentation is
+did, to the leader when it is done.  The leader adds them to the totals of
+the statement that launched the workers.  When per-node instrumentation is
 active, a worker also reports its per-node statistics, which the leader keeps
 apart from its own, and which EXPLAIN combines with them when it prints the
 plan; they are for display only.
@@ -158,8 +155,9 @@ Rules
 * A child entry's counters must not change after its Instrumentation has
   been finalized.  Such activity would not be part of any total.
 
-* An Instrumentation's own counters only include its children once it has
-  been finalized.
+* Read the totals of a statement with InstrTotalUsage(), and only once its
+  entry has been finalized: the entry's own counters do not include its
+  children before that.
 
 * Allocate child entries with InstrAllocNode, which places them in their
   Instrumentation's memory context.

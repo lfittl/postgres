@@ -254,18 +254,18 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * Set up query-level instrumentation if extensions have requested it via
 	 * query_instr_options. Ensure an extension has not allocated query_instr
 	 * itself.
+	 *
+	 * Alternatively, also set it up when running EXPLAIN (ANALYZE), as we
+	 * utilize query_instr as the parent for node instrumentation.
 	 */
 	Assert(queryDesc->query_instr == NULL);
-	if (queryDesc->query_instr_options)
-		queryDesc->query_instr = InstrAllocBase(queryDesc->query_instr_options);
+	if (queryDesc->query_instr_options || queryDesc->instrument_options)
+	{
+		estate->es_query_instr = InstrAlloc(queryDesc->instrument_options |
+											queryDesc->query_instr_options);
 
-	/*
-	 * Set up the query's instrumentation entry when per-node instrumentation
-	 * is requested (EXPLAIN ANALYZE).  It is the parent of the plan nodes'
-	 * entries, and takes care of the instrumentation stack on abort.
-	 */
-	if (queryDesc->instrument_options)
-		estate->es_query_instr = InstrAlloc(queryDesc->instrument_options);
+		queryDesc->query_instr = estate->es_query_instr;
+	}
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -348,9 +348,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	 */
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
-	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStartBase(queryDesc->query_instr);
+	/* Start up instrumentation for this execution run */
 	if (estate->es_query_instr)
 		InstrStart(estate->es_query_instr);
 
@@ -405,8 +403,6 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 
 	if (estate->es_query_instr)
 		InstrStop(estate->es_query_instr);
-	if (queryDesc->query_instr)
-		InstrStopBase(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -455,8 +451,6 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
 	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStartBase(queryDesc->query_instr);
 	if (estate->es_query_instr)
 		InstrStart(estate->es_query_instr);
 
@@ -469,8 +463,6 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 
 	if (estate->es_query_instr)
 		InstrStopFinalize(estate->es_query_instr);
-	if (queryDesc->query_instr)
-		InstrStopBase(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 

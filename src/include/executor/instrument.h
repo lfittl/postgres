@@ -108,17 +108,24 @@ typedef struct BaseInstrumentation
 /*
  * Instrumentation of a statement, or of another section of code.
  *
+ * An Instrumentation is the entry for a statement, whether a query or a
+ * utility command, or for a comparable unit of work such as a parallel
+ * worker's run or VACUUM of one relation.  It is the parent of its child
+ * entries (e.g. plan nodes).
+ *
  * Usage:
  * - Allocate with InstrAlloc, and release with InstrFree
  * - Call InstrStart before the activity you want to measure
- * - Call InstrStop / InstrStopFinalize afterwards; finalizing
- *   passes the total, including the child entries, on to the enclosing entry
+ * - Call InstrStop / InstrStopFinalize afterwards
+ * - Read the totals with InstrTotalUsage once the entry is finalized
  *
  * InstrStart/InstrStop may be called multiple times, e.g. once for
  * each fetch from a cursor.  The last stop call must be to
  * InstrStopFinalize.
  *
  * Aborts are handled through the resource owner the entry is registered with.
+ * Utility statements are measured with an entry in caller-provided memory
+ * instead, see InstrInit.
  *
  * See README.instrument for how totals, aborts, memory and parallel workers
  * are handled.
@@ -283,9 +290,13 @@ extern void InstrAccumStack(BaseInstrumentation *dst, BaseInstrumentation *add);
 
 extern Instrumentation *InstrAlloc(int instrument_options);
 extern void InstrFree(Instrumentation *instr);
+extern void InstrInit(Instrumentation *instr,
+					  int instrument_options);
 extern void InstrStart(Instrumentation *instr);
 extern void InstrStop(Instrumentation *instr);
 extern void InstrStopFinalize(Instrumentation *instr);
+extern void InstrTotalUsage(const Instrumentation *instr,
+							BufferUsage *bufusage, WalUsage *walusage);
 
 extern void InstrStartParallelQuery(void);
 extern void InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage);

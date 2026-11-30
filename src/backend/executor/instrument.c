@@ -350,16 +350,32 @@ InstrAlloc(int instrument_options)
 	/* Make sure we can't fail between allocating and registering the entry */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
 
-	instr = MemoryContextAllocZero(TopMemoryContext, sizeof(Instrumentation));
-	instr->instrument_options = instrument_options;
-
-	InstrInitBase(&instr->instr, instrument_options);
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
+	instr = MemoryContextAlloc(TopMemoryContext, sizeof(Instrumentation));
+	InstrInit(instr, instrument_options);
 
 	instr->owner = CurrentResourceOwner;
 	ResourceOwnerRememberInstrumentation(instr->owner, instr);
 
 	return instr;
+}
+
+/*
+ * Initialize an Instrumentation in caller-provided memory, for measuring a
+ * utility statement, which may end the transaction while running and with it
+ * any resource owner.
+ *
+ * Such an entry is never handed to a resource owner and cannot have child
+ * entries.  The caller must ensure InstrStopFinalize runs even on error,
+ * e.g. from a PG_FINALLY block.
+ */
+void
+InstrInit(Instrumentation *instr, int instrument_options)
+{
+	memset(instr, 0, sizeof(Instrumentation));
+	instr->instrument_options = instrument_options;
+
+	InstrInitBase(&instr->instr, instrument_options);
+	instr->instr.need_stack = InstrNeedStack(instrument_options);
 }
 
 /*
@@ -369,6 +385,9 @@ InstrAlloc(int instrument_options)
 void
 InstrFree(Instrumentation *instr)
 {
+	/* Entries in caller-provided memory are not released this way */
+	Assert(instr->owner != NULL);
+
 	/* Make sure nothing is lost if the caller did not finalize the entry */
 	InstrFinish(instr, true);
 
@@ -383,14 +402,23 @@ InstrFree(Instrumentation *instr)
 static MemoryContext
 InstrGetContext(Instrumentation *instr)
 {
-	/*
-	 * The entry is registered with a resource owner already, so the context
-	 * can go below TopMemoryContext right away.
-	 */
 	if (instr->instr_cxt == NULL)
+	{
+		/*
+		 * Entries in caller-provided memory, which no resource owner is
+		 * responsible for, cannot have children.
+		 */
+		if (instr->owner == NULL)
+			elog(ERROR, "query instrumentation entry cannot have child entries");
+
+		/*
+		 * The entry is registered with a resource owner already, so the
+		 * context can go below TopMemoryContext right away.
+		 */
 		instr->instr_cxt = AllocSetContextCreate(TopMemoryContext,
 												 "Instrumentation",
 												 ALLOCSET_SMALL_SIZES);
+	}
 
 	return instr->instr_cxt;
 }
@@ -428,6 +456,20 @@ InstrFinish(Instrumentation *instr, bool allow_stopped)
 	InstrStopFinalizeBase(&instr->instr, allow_stopped);
 
 	InstrPassOnUsage(instr);
+}
+
+/*
+ * Total buffer/WAL usage of a statement.  This is only complete once the
+ * statement's entry has been finalized.
+ */
+void
+InstrTotalUsage(const Instrumentation *instr, BufferUsage *bufusage,
+				WalUsage *walusage)
+{
+	if (bufusage)
+		*bufusage = instr->instr.bufusage;
+	if (walusage)
+		*walusage = instr->instr.walusage;
 }
 
 /*

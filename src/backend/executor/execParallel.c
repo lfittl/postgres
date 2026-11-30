@@ -1287,11 +1287,9 @@ ExecParallelFinish(ParallelExecutorInfo *pei)
 	 * plan nodes did; the per-node copies retrieved later are for EXPLAIN's
 	 * display only.
 	 *
-	 * A query without per-node instrumentation has no entry of its own; its
+	 * A query that nobody asked to instrument has no entry of its own; its
 	 * workers' usage then goes to whatever entry is current, which is where a
-	 * nested statement's own activity ends up as well.  Either way, the usage
-	 * is also added to the global counters that query-level measurements are
-	 * computed from.
+	 * nested statement's own activity ends up as well.
 	 */
 	instr = pei->planstate->state->es_query_instr;
 	if (instr != NULL)
