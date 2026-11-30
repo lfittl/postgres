@@ -32,17 +32,17 @@ static void WalUsageAdd(WalUsage *dst, WalUsage *add);
 
 
 /* General purpose instrumentation handling */
-Instrumentation *
-InstrAlloc(int instrument_options)
+BaseInstrumentation *
+InstrAllocBase(int instrument_options)
 {
-	Instrumentation *instr = palloc0_object(Instrumentation);
+	BaseInstrumentation *instr = palloc0_object(BaseInstrumentation);
 
-	InstrInitOptions(instr, instrument_options);
+	InstrInitBase(instr, instrument_options);
 	return instr;
 }
 
 void
-InstrInitOptions(Instrumentation *instr, int instrument_options)
+InstrInitBase(BaseInstrumentation *instr, int instrument_options)
 {
 	instr->need_bufusage = (instrument_options & INSTRUMENT_BUFFERS) != 0;
 	instr->need_walusage = (instrument_options & INSTRUMENT_WAL) != 0;
@@ -50,12 +50,12 @@ InstrInitOptions(Instrumentation *instr, int instrument_options)
 }
 
 inline void
-InstrStart(Instrumentation *instr)
+InstrStartBase(BaseInstrumentation *instr)
 {
 	if (instr->need_timer)
 	{
 		if (!INSTR_TIME_IS_ZERO(instr->starttime))
-			elog(ERROR, "InstrStart called twice in a row");
+			elog(ERROR, "InstrStartBase called twice in a row");
 		else
 			INSTR_TIME_SET_CURRENT_FAST(instr->starttime);
 	}
@@ -69,11 +69,11 @@ InstrStart(Instrumentation *instr)
 }
 
 /*
- * Helper for InstrStop() and InstrStopNode(), to avoid code duplication
+ * Helper for InstrStopBase() and InstrStopNode(), to avoid code duplication
  * despite slightly different needs about how time is accumulated.
  */
 static inline void
-InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
+InstrStopCommon(BaseInstrumentation *instr, instr_time *accum_time)
 {
 	instr_time	endtime;
 
@@ -81,7 +81,7 @@ InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
 	if (instr->need_timer)
 	{
 		if (INSTR_TIME_IS_ZERO(instr->starttime))
-			elog(ERROR, "InstrStop called without start");
+			elog(ERROR, "InstrStopBase called without start");
 
 		INSTR_TIME_SET_CURRENT_FAST(endtime);
 		INSTR_TIME_ACCUM_DIFF(*accum_time, endtime, instr->starttime);
@@ -89,7 +89,7 @@ InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
 		INSTR_TIME_SET_ZERO(instr->starttime);
 	}
 
-	/* Add delta of buffer usage since InstrStart to the totals */
+	/* Add delta of buffer usage since InstrStartBase to the totals */
 	if (instr->need_bufusage)
 		BufferUsageAccumDiff(&instr->bufusage,
 							 &pgBufferUsage, &instr->bufusage_start);
@@ -100,7 +100,7 @@ InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
 }
 
 void
-InstrStop(Instrumentation *instr)
+InstrStopBase(BaseInstrumentation *instr)
 {
 	InstrStopCommon(instr, &instr->total);
 }
@@ -123,7 +123,7 @@ void
 InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mode)
 {
 	memset(instr, 0, sizeof(NodeInstrumentation));
-	InstrInitOptions(&instr->instr, instrument_options);
+	InstrInitBase(&instr->instr, instrument_options);
 	instr->async_mode = async_mode;
 }
 
@@ -131,7 +131,7 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 inline void
 InstrStartNode(NodeInstrumentation *instr)
 {
-	InstrStart(&instr->instr);
+	InstrStartBase(&instr->instr);
 }
 
 /* Exit from a plan node */
@@ -144,7 +144,7 @@ InstrStopNode(NodeInstrumentation *instr, double nTuples)
 	instr->tuplecount += nTuples;
 
 	/*
-	 * Note that in contrast to InstrStop() the time is accumulated into
+	 * Note that in contrast to InstrStopBase() the time is accumulated into
 	 * NodeInstrumentation->counter, with total only getting updated in
 	 * InstrEndLoop.  We need the separate counter variable because we need to
 	 * calculate start-up time for the first tuple in each cycle, and then
@@ -256,7 +256,7 @@ InstrAllocTrigger(int n, int instrument_options)
 	int			i;
 
 	for (i = 0; i < n; i++)
-		InstrInitOptions(&tginstr[i].instr, instrument_options);
+		InstrInitBase(&tginstr[i].instr, instrument_options);
 
 	return tginstr;
 }
@@ -264,13 +264,13 @@ InstrAllocTrigger(int n, int instrument_options)
 void
 InstrStartTrigger(TriggerInstrumentation *tginstr)
 {
-	InstrStart(&tginstr->instr);
+	InstrStartBase(&tginstr->instr);
 }
 
 void
 InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings)
 {
-	InstrStop(&tginstr->instr);
+	InstrStopBase(&tginstr->instr);
 	tginstr->firings += firings;
 }
 

@@ -110,10 +110,10 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContext oldcontext;
 	StringInfo	buf = &myState->buf;
 	int			natts = typeinfo->natts;
-	Instrumentation *instr = &myState->metrics.instr;
+	BaseInstrumentation *instr = &myState->metrics.instr;
 
 	/* Start per-tuple measurement */
-	InstrStart(instr);
+	InstrStartBase(instr);
 
 	/* Set or update my derived attribute info, if needed */
 	if (myState->attrinfo != typeinfo || myState->nattrs != natts)
@@ -182,7 +182,7 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContextReset(myState->tmpcontext);
 
 	/* Stop per-tuple measurement */
-	InstrStop(instr);
+	InstrStopBase(instr);
 
 	return true;
 }
@@ -225,7 +225,7 @@ serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 		instrument_options |= INSTRUMENT_TIMER;
 	if (receiver->es->buffers)
 		instrument_options |= INSTRUMENT_BUFFERS;
-	InstrInitOptions(&receiver->metrics.instr, instrument_options);
+	InstrInitBase(&receiver->metrics.instr, instrument_options);
 }
 
 /*

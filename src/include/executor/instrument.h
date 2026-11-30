@@ -57,7 +57,7 @@ typedef struct WalUsage
 	int64		wal_buffers_full;	/* # of times the WAL buffers became full */
 } WalUsage;
 
-/* Flag bits included in InstrAlloc's instrument_options bitmask */
+/* Flag bits included in InstrAllocBase's instrument_options bitmask */
 typedef enum InstrumentOption
 {
 	INSTRUMENT_TIMER = 1 << 0,	/* needs timer (and row counts) */
@@ -71,31 +71,31 @@ typedef enum InstrumentOption
 /*
  * General purpose instrumentation that can capture time and WAL/buffer usage
  *
- * Initialized through InstrAlloc, followed by one or more calls to a pair of
- * InstrStart/InstrStop (activity is measured in between).
+ * Initialized through InstrAllocBase, followed by one or more calls to a pair
+ * of InstrStartBase/InstrStopBase (activity is measured in between).
  */
-typedef struct Instrumentation
+typedef struct BaseInstrumentation
 {
 	/* Parameters set at creation: */
 	bool		need_timer;		/* true if we need timer data */
 	bool		need_bufusage;	/* true if we need buffer usage data */
 	bool		need_walusage;	/* true if we need WAL usage data */
 	/* Internal state keeping: */
-	instr_time	starttime;		/* start time of last InstrStart */
+	instr_time	starttime;		/* start time of last InstrStartBase */
 	BufferUsage bufusage_start; /* buffer usage at start */
 	WalUsage	walusage_start; /* WAL usage at start */
 	/* Accumulated statistics: */
 	instr_time	total;			/* total runtime */
 	BufferUsage bufusage;		/* total buffer usage */
 	WalUsage	walusage;		/* total WAL usage */
-} Instrumentation;
+} BaseInstrumentation;
 
 /*
  * Specialized instrumentation for per-node execution statistics
  */
 typedef struct NodeInstrumentation
 {
-	Instrumentation instr;
+	BaseInstrumentation instr;
 	/* Parameters set at node creation: */
 	bool		async_mode;		/* true if node is in async mode */
 	/* Info about current plan cycle: */
@@ -120,7 +120,7 @@ typedef struct WorkerNodeInstrumentation
 
 typedef struct TriggerInstrumentation
 {
-	Instrumentation instr;
+	BaseInstrumentation instr;
 	int64		firings;		/* number of times the instrumented trigger
 								 * was fired */
 } TriggerInstrumentation;
@@ -128,10 +128,10 @@ typedef struct TriggerInstrumentation
 extern PGDLLIMPORT BufferUsage pgBufferUsage;
 extern PGDLLIMPORT WalUsage pgWalUsage;
 
-extern Instrumentation *InstrAlloc(int instrument_options);
-extern void InstrInitOptions(Instrumentation *instr, int instrument_options);
-extern void InstrStart(Instrumentation *instr);
-extern void InstrStop(Instrumentation *instr);
+extern BaseInstrumentation *InstrAllocBase(int instrument_options);
+extern void InstrInitBase(BaseInstrumentation *instr, int instrument_options);
+extern void InstrStartBase(BaseInstrumentation *instr);
+extern void InstrStopBase(BaseInstrumentation *instr);
 
 extern NodeInstrumentation *InstrAllocNode(int instrument_options,
 										   bool async_mode);

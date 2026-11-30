@@ -261,6 +261,7 @@ Barrier
 BaseBackupCmd
 BaseBackupTargetHandle
 BaseBackupTargetType
+BaseInstrumentation
 BatchMVCCState
 BeginDirectModify_function
 BeginForeignInsert_function
@@ -1356,7 +1357,6 @@ InjectionPointSharedState
 InjectionPointsCtl
 InlineCodeBlock
 InsertStmt
-Instrumentation
 Int128AggState
 Int8TransTypeData
 IntRBTreeNode

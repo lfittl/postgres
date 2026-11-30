@@ -920,7 +920,7 @@ pgss_planner(Query *parse,
 		&& pgss_track_planning && query_string
 		&& parse->queryId != INT64CONST(0))
 	{
-		Instrumentation instr = {0};
+		BaseInstrumentation instr = {0};
 
 		/*
 		 * We need to track buffer usage as the planner can access them.
@@ -928,8 +928,8 @@ pgss_planner(Query *parse,
 		 * Similarly the planner could write some WAL records in some cases
 		 * (e.g. setting a hint bit with those being WAL-logged)
 		 */
-		InstrInitOptions(&instr, INSTRUMENT_ALL);
-		InstrStart(&instr);
+		InstrInitBase(&instr, INSTRUMENT_ALL);
+		InstrStartBase(&instr);
 
 		nesting_level++;
 		PG_TRY();
@@ -947,7 +947,7 @@ pgss_planner(Query *parse,
 		}
 		PG_END_TRY();
 
-		InstrStop(&instr);
+		InstrStopBase(&instr);
 
 		pgss_store(query_string,
 				   parse->queryId,
@@ -1158,10 +1158,10 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		!IsA(parsetree, PrepareStmt))
 	{
 		uint64		rows;
-		Instrumentation instr = {0};
+		BaseInstrumentation instr = {0};
 
-		InstrInitOptions(&instr, INSTRUMENT_ALL);
-		InstrStart(&instr);
+		InstrInitBase(&instr, INSTRUMENT_ALL);
+		InstrStartBase(&instr);
 
 		nesting_level++;
 		PG_TRY();
@@ -1192,7 +1192,7 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		 */
 		pstmt = NULL;
 
-		InstrStop(&instr);
+		InstrStopBase(&instr);
 
 		/*
 		 * Track the total number of rows retrieved or affected by the utility

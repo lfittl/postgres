@@ -637,7 +637,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 				new_rel_allfrozen;
 	PGRUsage	ru0;
 	TimestampTz starttime = 0;
-	Instrumentation *instr = NULL;
+	BaseInstrumentation *instr = NULL;
 	ErrorContextCallback errcallback;
 	char	  **indnames = NULL;
 	Size		dead_items_max_bytes = 0;
@@ -648,8 +648,8 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	if (instrument)
 	{
 		pg_rusage_init(&ru0);
-		instr = InstrAlloc(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
-		InstrStart(instr);
+		instr = InstrAllocBase(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+		InstrStartBase(instr);
 	}
 
 	/* Used for instrumentation and stats report */
@@ -990,7 +990,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	{
 		TimestampTz endtime = GetCurrentTimestamp();
 
-		InstrStop(instr);
+		InstrStopBase(instr);
 
 		if (verbose || params->log_vacuum_min_duration == 0 ||
 			TimestampDifferenceExceeds(starttime, endtime,
@@ -3907,7 +3907,8 @@ vacuum_error_callback(void *arg)
 
 /*
  * Updates the information required for vacuum error callback.  This also saves
- * the current information which can be later restored via restore_vacuum_error_info.
+ * the current information which can be later restored via
+ * restore_vacuum_error_info.
  */
 static void
 update_vacuum_error_info(LVRelState *vacrel, LVSavedErrInfo *saved_vacrel,
@@ -3926,7 +3927,8 @@ update_vacuum_error_info(LVRelState *vacrel, LVSavedErrInfo *saved_vacrel,
 }
 
 /*
- * Restores the vacuum information saved via a prior call to update_vacuum_error_info.
+ * Restores the vacuum information saved via a prior call to
+ * update_vacuum_error_info.
  */
 static void
 restore_vacuum_error_info(LVRelState *vacrel,

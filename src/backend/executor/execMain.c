@@ -257,7 +257,7 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	Assert(queryDesc->query_instr == NULL);
 	if (queryDesc->query_instr_options)
-		queryDesc->query_instr = InstrAlloc(queryDesc->query_instr_options);
+		queryDesc->query_instr = InstrAllocBase(queryDesc->query_instr_options);
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -342,7 +342,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+		InstrStartBase(queryDesc->query_instr);
 
 	/*
 	 * extract information from the query descriptor and the query feature.
@@ -394,7 +394,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 		dest->rShutdown(dest);
 
 	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+		InstrStopBase(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -444,7 +444,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+		InstrStartBase(queryDesc->query_instr);
 
 	/* Run ModifyTable nodes to completion */
 	ExecPostprocessPlan(estate);
@@ -454,7 +454,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 		AfterTriggerEndQuery(estate);
 
 	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+		InstrStopBase(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -1829,7 +1829,8 @@ ExecutePlan(QueryDesc *queryDesc,
 
 
 /*
- * ExecRelCheck --- check that tuple meets check constraints for result relation
+ * ExecRelCheck --- check that tuple meets check constraints for result
+ * relation
  *
  * Returns NULL if OK, else name of failed check constraint
  */
@@ -2146,8 +2147,8 @@ ExecConstraints(ResultRelInfo *resultRelInfo,
  * generated columns are satisfied.  A return value > 0 means a not-null
  * violation happened for that attribute.
  *
- * notnull_virtual_attrs is the list of the attnums of virtual generated column with
- * not-null constraints.
+ * notnull_virtual_attrs is the list of the attnums of virtual generated column
+ * with not-null constraints.
  */
 AttrNumber
 ExecRelGenVirtualNotNull(ResultRelInfo *resultRelInfo, TupleTableSlot *slot,
