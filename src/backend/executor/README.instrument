@@ -59,8 +59,7 @@ For example, while a query runs a Seq Scan below a NestLoop, the stack is:
 
 Entries are pushed when they start and popped when they stop.  Only entries
 that track buffer or WAL usage go on the stack; time is measured
-independently of it.  Plain BaseInstrumentation entries, used outside of
-Instrumentations, still take snapshots of global counters instead.
+independently of it.
 
 Plan node counters are thus exclusive of the nodes below: they only count
 what happened while the node itself was on top, which includes statements
@@ -100,6 +99,9 @@ Utility statements are measured by their consumer, e.g. pg_stat_statements,
 with an Instrumentation that lives in the consumer's stack frame rather than
 being tied to a resource owner, since the command may end the transaction
 while running.  The consumer must finalize it from a PG_FINALLY block.
+pg_stat_statements measures planning the same way: a resource owner would
+do there, but an entry in the stack frame saves an allocation for every
+statement planned.
 
 
 Abort Safety
@@ -109,16 +111,26 @@ An error can abandon a statement at any point, leaving entries on the stack
 that will never be stopped.  An Instrumentation is therefore registered with
 the resource owner that is current when it is allocated, and it stays
 registered until it is released, in particular also between the steps of a
-cursor.  On abort, the resource owner cleanup unwinds the stack to below the
-entry, popping everything above it, and passes on the entry's total.
+cursor.  (An entry from InstrAllocInContext is registered when it
+first starts instead, and until it is finalized.)  On abort, the resource
+owner cleanup unwinds the stack to below the entry, popping everything above
+it, and passes on the entry's total.
 
 That is exactly what a regular finalization does, and an entry only ever
 passes on its total once.  Hence the normal and the abort path can never
 count anything twice, and the order in which the resource owner releases
 entries does not matter.  Child entries need no cleanup of their own, since
-they are only part of their statement's total.  The per-node
-breakdown of an aborted statement is lost, but its activity reaches the
-entry that was current when it started.
+they are only part of their statement's total.  The per-node breakdown of an
+aborted statement is lost, but its activity reaches the entry that was
+current when it started.
+
+An Instrumentation in the caller's stack frame has no resource owner, and
+must be finalized from a PG_FINALLY block instead, which unwinds the stack
+in the same way.
+
+There is no way to clean up after an entry that is neither an Instrumentation
+nor the child of one, so everything that goes on the stack must be one of
+the two.
 
 
 Memory
@@ -128,13 +140,20 @@ Entries must stay valid until they are finalized, which on abort happens
 after portal memory has already been released.  An Instrumentation and its
 child entries therefore cannot live in the per-query memory.
 
-An Instrumentation is allocated on its own in TopMemoryContext and registered
-with the resource owner right away.  It gets a memory context for its child
-entries, below TopMemoryContext, only when the first one is allocated, since
-most statements have none and setting up a memory context for each would be
-a noticeable cost for short statements.  The caller releases the entry,
-along with that context, with InstrFree.  The executor does that in
-ExecutorEnd.
+An Instrumentation from InstrAlloc is allocated on its own in
+TopMemoryContext and registered with the resource owner right away.  It gets
+a memory context for its child entries, below TopMemoryContext, only when
+the first one is allocated, since most statements have none and setting up a
+memory context for each would be a noticeable cost for short statements.
+The caller releases the entry, along with that context, with InstrFree.
+This is what the executor does, in ExecutorEnd.
+
+For callers without such a well-defined end, InstrAllocInContext puts
+the entry into a dedicated memory context instead, which goes away with the
+caller's memory.  The context starts out below the caller's memory, so that
+it is freed with it if the entry is never started, moves under
+TopMemoryContext while a resource owner is responsible for it, and goes back
+below the caller's memory once the entry is finalized.
 
 
 Parallel Query
@@ -152,6 +171,10 @@ plan; they are for display only.
 Rules
 -----
 
+* Only Instrumentations and their child entries may go on the stack, i.e.
+  track buffer or WAL usage.  To measure a section of code on its own, use an
+  Instrumentation.
+
 * A child entry's counters must not change after its Instrumentation has
   been finalized.  Such activity would not be part of any total.
 
@@ -159,5 +182,5 @@ Rules
   entry has been finalized: the entry's own counters do not include its
   children before that.
 
-* Allocate child entries with InstrAllocNode, which places them in their
-  Instrumentation's memory context.
+* Allocate child entries with InstrAllocNode or InstrAllocChild, which place
+  them in their Instrumentation's memory context.

@@ -920,16 +920,24 @@ pgss_planner(Query *parse,
 		&& pgss_track_planning && query_string
 		&& parse->queryId != INT64CONST(0))
 	{
-		BaseInstrumentation instr = {0};
+		Instrumentation instr;
+		BufferUsage bufusage;
+		WalUsage	walusage;
 
 		/*
 		 * We need to track buffer usage as the planner can access them.
 		 *
 		 * Similarly the planner could write some WAL records in some cases
 		 * (e.g. setting a hint bit with those being WAL-logged)
+		 *
+		 * Planning can also run arbitrary code, e.g. functions evaluated at
+		 * plan time, so measure it with an Instrumentation rather than a
+		 * BaseInstrumentation, like EXPLAIN does.  The entry lives in our
+		 * stack frame and no resource owner knows about it, which avoids an
+		 * allocation, so it has to be finalized even on error.
 		 */
-		InstrInitBase(&instr, INSTRUMENT_ALL);
-		InstrStartBase(&instr);
+		InstrInit(&instr, INSTRUMENT_ALL);
+		InstrStart(&instr);
 
 		nesting_level++;
 		PG_TRY();
@@ -943,11 +951,12 @@ pgss_planner(Query *parse,
 		}
 		PG_FINALLY();
 		{
+			InstrStopFinalize(&instr);
 			nesting_level--;
 		}
 		PG_END_TRY();
 
-		InstrStopBase(&instr);
+		InstrTotalUsage(&instr, &bufusage, &walusage);
 
 		pgss_store(query_string,
 				   parse->queryId,
@@ -955,10 +964,10 @@ pgss_planner(Query *parse,
 				   parse->stmt_len,
 				   nesting_level == 0,
 				   PGSS_PLAN,
-				   INSTR_TIME_GET_MILLISEC(instr.total),
+				   INSTR_TIME_GET_MILLISEC(instr.instr.total),
 				   0,
-				   &instr.bufusage,
-				   &instr.walusage,
+				   &bufusage,
+				   &walusage,
 				   NULL,
 				   NULL,
 				   0,
