@@ -122,13 +122,12 @@ SELECT query, calls,
   WHERE query LIKE 'INSERT INTO pgss_trig_tab%'
   ORDER BY query COLLATE "C";
 
--- Buffer usage of a cursor's query should be counted towards the statement
--- that fetched from the cursor, also when the cursor's query is tracked
+-- Buffer usage of a cursor's query should be counted as a whole towards the
+-- statement that closed the cursor, also when the cursor's query is tracked
 -- itself (track = all), and different statements fetch from the same cursor.
--- Each of the two statements moves through half of the table's rows, so each
--- must show between a quarter and three quarters of its pages, and both
--- together at least all of them.  (Bounds rather than exact counts, to stay
--- clear of effects such as read-ahead.)
+-- Each of the two statements moves through half of the table's rows, but only
+-- the second one, which closes the cursor, must show the table's pages, and
+-- it must show at least all of them.
 SET pg_stat_statements.track = 'all';
 CREATE FUNCTION pgss_cursor_open_half() RETURNS void AS $$
 DECLARE
@@ -154,18 +153,12 @@ SELECT pgss_cursor_move_rest();
 COMMIT;
 
 SELECT query, calls,
-  local_blks_hit + local_blks_read BETWEEN pages / 4 AND pages * 3 / 4
-    AS has_half_block_accesses
+  local_blks_hit + local_blks_read >= pages AS has_all_block_accesses
   FROM pg_stat_statements,
     (SELECT pg_relation_size('pgss_trig_work_tab') /
        current_setting('block_size')::int AS pages) s
   WHERE query LIKE 'SELECT pgss_cursor_%'
   ORDER BY query COLLATE "C";
-SELECT sum(local_blks_hit + local_blks_read) >=
-    pg_relation_size('pgss_trig_work_tab') / current_setting('block_size')::int
-    AS has_all_block_accesses
-  FROM pg_stat_statements
-  WHERE query LIKE 'SELECT pgss_cursor_%';
 DROP FUNCTION pgss_cursor_open_half;
 DROP FUNCTION pgss_cursor_move_rest;
 

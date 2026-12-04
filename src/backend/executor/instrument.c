@@ -350,16 +350,32 @@ InstrQueryAlloc(int instrument_options)
 	/* Make sure we can't fail between allocating and registering the entry */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
 
-	instr = MemoryContextAllocZero(TopMemoryContext, sizeof(QueryInstrumentation));
-	instr->instrument_options = instrument_options;
-
-	InstrInitOptions(&instr->instr, instrument_options);
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
+	instr = MemoryContextAlloc(TopMemoryContext, sizeof(QueryInstrumentation));
+	InstrQueryInit(instr, instrument_options);
 
 	instr->owner = CurrentResourceOwner;
 	ResourceOwnerRememberInstrumentation(instr->owner, instr);
 
 	return instr;
+}
+
+/*
+ * Initialize a query entry in caller-provided memory, for measuring a utility
+ * statement, which may end the transaction while running and with it any
+ * resource owner.
+ *
+ * Such an entry is never handed to a resource owner and cannot have child
+ * entries.  The caller must ensure InstrQueryStopFinalize runs even on error,
+ * e.g. from a PG_FINALLY block.
+ */
+void
+InstrQueryInit(QueryInstrumentation *qinstr, int instrument_options)
+{
+	memset(qinstr, 0, sizeof(QueryInstrumentation));
+	qinstr->instrument_options = instrument_options;
+
+	InstrInitOptions(&qinstr->instr, instrument_options);
+	qinstr->instr.need_stack = InstrNeedStack(instrument_options);
 }
 
 /*
@@ -369,6 +385,9 @@ InstrQueryAlloc(int instrument_options)
 void
 InstrQueryFree(QueryInstrumentation *qinstr)
 {
+	/* Entries in caller-provided memory are not released this way */
+	Assert(qinstr->owner != NULL);
+
 	/* Make sure nothing is lost if the caller did not finalize the entry */
 	InstrQueryFinish(qinstr, true);
 
@@ -383,14 +402,23 @@ InstrQueryFree(QueryInstrumentation *qinstr)
 static MemoryContext
 InstrQueryGetContext(QueryInstrumentation *qinstr)
 {
-	/*
-	 * The entry is registered with a resource owner already, so the context
-	 * can go below TopMemoryContext right away.
-	 */
 	if (qinstr->instr_cxt == NULL)
+	{
+		/*
+		 * Entries in caller-provided memory, which no resource owner is
+		 * responsible for, cannot have children.
+		 */
+		if (qinstr->owner == NULL)
+			elog(ERROR, "query instrumentation entry cannot have child entries");
+
+		/*
+		 * The entry is registered with a resource owner already, so the
+		 * context can go below TopMemoryContext right away.
+		 */
 		qinstr->instr_cxt = AllocSetContextCreate(TopMemoryContext,
 												  "Instrumentation",
 												  ALLOCSET_SMALL_SIZES);
+	}
 
 	return qinstr->instr_cxt;
 }
@@ -428,6 +456,20 @@ InstrQueryFinish(QueryInstrumentation *qinstr, bool allow_stopped)
 	InstrStopFinalizeInternal(&qinstr->instr, allow_stopped);
 
 	InstrQueryPassOnUsage(qinstr);
+}
+
+/*
+ * Total buffer/WAL usage of a statement.  This is only complete once the
+ * statement's entry has been finalized.
+ */
+void
+InstrTotalUsage(const QueryInstrumentation *qinstr, BufferUsage *bufusage,
+				WalUsage *walusage)
+{
+	if (bufusage)
+		*bufusage = qinstr->instr.bufusage;
+	if (walusage)
+		*walusage = qinstr->instr.walusage;
 }
 
 /*
