@@ -233,6 +233,14 @@ typedef struct WorkerNodeInstrumentation
 	pg_attribute_counted_by(num_workers) NodeInstrumentation instrument[FLEXIBLE_ARRAY_MEMBER];
 } WorkerNodeInstrumentation;
 
+/*
+ * Trigger instrumentation
+ *
+ * Measures time and, when requested, buffer/WAL usage across all firings of
+ * a trigger.  Like a plan node entry, the entry is a child of the query
+ * entry, whose total it is part of, and its counters are what EXPLAIN shows
+ * for the trigger.
+ */
 typedef struct TriggerInstrumentation
 {
 	Instrumentation instr;
@@ -359,7 +367,8 @@ extern void InstrUpdateTupleCount(NodeInstrumentation *instr, double nTuples);
 extern void InstrEndLoop(NodeInstrumentation *instr);
 extern void InstrAggNode(NodeInstrumentation *dst, NodeInstrumentation *add);
 
-extern TriggerInstrumentation *InstrAllocTrigger(int n, int instrument_options);
+extern TriggerInstrumentation *InstrAllocTrigger(QueryInstrumentation *qinstr,
+												 int n, int instrument_options);
 extern void InstrStartTrigger(TriggerInstrumentation *tginstr);
 extern void InstrStopTrigger(TriggerInstrumentation *tginstr, int64 firings);
 
