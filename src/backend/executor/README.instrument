@@ -1,0 +1,162 @@
+src/backend/executor/README.instrument
+
+Instrumentation
+===============
+
+The instrumentation subsystem measures time, buffer usage and WAL activity
+of query execution and similar work, for use by EXPLAIN ANALYZE, modules
+like pg_stat_statements, and other consumers.
+
+It is designed so that:
+
+* measuring a section of code is cheap, even when the section runs very
+  often and only the aggregate matters, as with per-node instrumentation in
+  the executor;
+
+* nested measurements add up correctly, also when execution is aborted by
+  an error.
+
+
+Entries
+-------
+
+An Instrumentation is the basic unit of measurement: it collects time,
+buffer and WAL usage.  Specialized variants build on it:
+
+QueryInstrumentation   A query entry, measuring one statement.  Child entries
+                       are registered with it and count towards its total,
+                       and it takes care of abort cleanup for them.
+
+NodeInstrumentation    A child entry of a query entry, with per-plan-node
+                       statistics (tuple counts, loops, startup time, etc.).
+
+Note that TriggerInstrumentation also builds on Instrumentation, but only
+measures the time and firings of a trigger.  It is currently not a child
+entry and does not go on the stack. Instead, a trigger's buffer and WAL
+usage is counted in whichever entry is current while it runs.
+
+
+The Stack
+---------
+
+Buffer and WAL usage is tracked with a per-backend stack of entries.  The
+buffer manager, WAL insertion etc. add their counts directly to the entry on
+top of the stack, the current entry.  Entries are pushed when they start and
+popped when they stop, and they start out zeroed, so each one holds exactly
+what happened while it was on top.
+
+When the stack is empty, the current entry is the session-level entry.  It
+is not itself on the stack, and accumulates what no other entry is
+measuring, plus the totals passed on to it.
+
+For example, while a query runs a Seq Scan below a NestLoop, the stack is:
+
+    session entry          (not on the stack, current when it is empty)
+    0: query entry
+    1: NestLoop
+    2: Seq Scan            <-- current
+
+Starting and stopping an entry is just a push and a pop, which keeps
+measuring cheap even around every call of every plan node.  Popping an entry
+does not add its counters to the entry below it: a plan node is pushed and
+popped for every tuple it returns, so that would be too expensive, and it
+would complicate cleanup after an error.  A plan node's counters are
+therefore exclusive, i.e. they do not include what the nodes below it did.
+That also avoids the hazard of parallel workers summing up their children,
+and that activity then being counted twice when the leader combines their
+per-node entries with its own.
+
+Instead, plan node entries are registered as children of their query entry,
+which is on the stack below them and holds what happened outside of any of
+them.  When the query entry is finalized, at the end of the query, the
+counters of its children are added to its own, and this total is passed on
+to the entry that is current at that point.  For a query run by a plan node
+of another query, e.g. through a function the node called, that is this plan
+node, whose counters thus do include the queries it ran.  The child entries
+themselves are left as they are: EXPLAIN computes the inclusive numbers it
+shows by summing up each subtree when it prints the plan.
+
+Not every entry goes on the stack.  One that only measures time is never
+pushed, as time is measured independently of the stack.  Plain
+Instrumentation entries are not pushed either: they still take snapshots of
+the global counters pgBufferUsage and pgWalUsage, which are kept updated
+alongside the stack.  That covers measurements outside of the executor.  For
+now, the totals of a statement that consumers such as pg_stat_statements
+read from its query entry, QueryDesc->query_instr, are measured by such
+snapshots as well, whether or not the entry is on the stack for the sake of
+its plan nodes.
+
+
+Abort Safety
+------------
+
+An error can abandon a query at any point, leaving entries on the stack that
+will never be stopped.  A query entry is therefore registered with the
+resource owner that is current when it is allocated, and it stays registered
+until it is released, also while the query is not running, as between two
+fetches from a cursor.  On abort, the resource owner cleanup unwinds the
+stack to below the entry, popping everything above it, and passes on the
+entry's total.
+
+The abort cleanup does the same as a regular finalization, and an entry
+remembers that it has passed on its total, so that this happens only once.
+An error after an entry was finalized therefore counts nothing twice.  If an
+abort releases several query entries, each passes on its total to the entry
+that is current at that point.  The activity of all of them thus ends up in
+the entry that was current when the outermost one started, whichever order
+the resource owner releases them in.
+
+Child entries need no cleanup of their own: they are popped along with
+everything else above their query entry, and their counters are part of its
+total.  The per-node breakdown of an aborted query is lost, but its activity
+is not.
+
+
+Memory
+------
+
+Entries must stay valid until they are finalized, which on abort happens
+after portal memory has already been released.  A query entry and its child
+entries therefore cannot live in the per-query memory.
+
+A query entry is allocated on its own in TopMemoryContext and registered
+with the resource owner right away.  Its child entries go into a memory
+context of their own, below TopMemoryContext, which is created when the
+first one is allocated.  The entry is released along with that context, by
+the executor in ExecutorEnd, or by the resource owner on abort.
+
+
+Parallel Query
+--------------
+
+When a parallel worker is done, it reports its total buffer and WAL usage
+for its part of the query to the leader, including what its plan nodes did.
+The leader adds that to the global counters pgBufferUsage and pgWalUsage, so
+that measurements by snapshot include the workers' activity, and directly to
+the query entry of the statement that launched the workers, so that it
+becomes part of the query's total.
+
+The usage does not go to the current entry, as the leader's own activity
+would: at that point that is typically the Gather node, where EXPLAIN would
+then show the workers' activity twice, once from this total and once from
+the workers' per-node statistics for the Gather's child nodes.  Only if the
+statement has no query entry that tracks buffer or WAL usage, and thus no
+plan node entries on the stack either, is it added to the current entry.
+
+With per-node instrumentation, a worker also reports its per-node
+statistics.  The leader keeps those apart from its own node entries.  They
+are for display only: EXPLAIN combines them with the leader's when it prints
+the plan.
+
+
+Rules
+-----
+
+* A child entry's counters must not change after its query entry has been
+  finalized.  Such activity would not be part of any total.
+
+* A query entry's own counters only include its children once it has been
+  finalized.
+
+* Allocate child entries with InstrAllocNode, which places them in their
+  query entry's memory context.
