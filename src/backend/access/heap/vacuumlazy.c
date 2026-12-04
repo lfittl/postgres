@@ -1011,8 +1011,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 
 			TimestampDifference(starttime, endtime, &secs_dur, &usecs_dur);
 
-			walusage = instr->instr.walusage;
-			bufferusage = instr->instr.bufusage;
+			InstrTotalUsage(instr, &bufferusage, &walusage);
 
 			total_blks_hit = bufferusage.shared_blks_hit +
 				bufferusage.local_blks_hit;
