@@ -637,8 +637,7 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 				new_rel_allfrozen;
 	PGRUsage	ru0;
 	TimestampTz starttime = 0;
-	WalUsage	startwalusage = pgWalUsage;
-	BufferUsage startbufferusage = pgBufferUsage;
+	Instrumentation *instr = NULL;
 	ErrorContextCallback errcallback;
 	char	  **indnames = NULL;
 	Size		dead_items_max_bytes = 0;
@@ -647,7 +646,11 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	instrument = (verbose || (AmAutoVacuumWorkerProcess() &&
 							  params->log_vacuum_min_duration >= 0));
 	if (instrument)
+	{
 		pg_rusage_init(&ru0);
+		instr = InstrAllocInContext(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+		InstrStart(instr);
+	}
 
 	/* Used for instrumentation and stats report */
 	starttime = GetCurrentTimestamp();
@@ -987,14 +990,14 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 	{
 		TimestampTz endtime = GetCurrentTimestamp();
 
+		InstrStopFinalize(instr);
+
 		if (verbose || params->log_vacuum_min_duration == 0 ||
 			TimestampDifferenceExceeds(starttime, endtime,
 									   params->log_vacuum_min_duration))
 		{
 			long		secs_dur;
 			int			usecs_dur;
-			WalUsage	walusage;
-			BufferUsage bufferusage;
 			StringInfoData buf;
 			char	   *msgfmt;
 			int32		diff;
@@ -1003,12 +1006,12 @@ heap_vacuum_rel(Relation rel, const VacuumParams *params,
 			int64		total_blks_hit;
 			int64		total_blks_read;
 			int64		total_blks_dirtied;
+			BufferUsage bufferusage;
+			WalUsage	walusage;
+
+			InstrTotalUsage(instr, &bufferusage, &walusage);
 
 			TimestampDifference(starttime, endtime, &secs_dur, &usecs_dur);
-			memset(&walusage, 0, sizeof(WalUsage));
-			WalUsageAccumDiff(&walusage, &pgWalUsage, &startwalusage);
-			memset(&bufferusage, 0, sizeof(BufferUsage));
-			BufferUsageAccumDiff(&bufferusage, &pgBufferUsage, &startbufferusage);
 
 			total_blks_hit = bufferusage.shared_blks_hit +
 				bufferusage.local_blks_hit;
@@ -3906,7 +3909,8 @@ vacuum_error_callback(void *arg)
 
 /*
  * Updates the information required for vacuum error callback.  This also saves
- * the current information which can be later restored via restore_vacuum_error_info.
+ * the current information which can be later restored via
+ * restore_vacuum_error_info.
  */
 static void
 update_vacuum_error_info(LVRelState *vacrel, LVSavedErrInfo *saved_vacrel,
@@ -3925,7 +3929,8 @@ update_vacuum_error_info(LVRelState *vacrel, LVSavedErrInfo *saved_vacrel,
 }
 
 /*
- * Restores the vacuum information saved via a prior call to update_vacuum_error_info.
+ * Restores the vacuum information saved via a prior call to
+ * update_vacuum_error_info.
  */
 static void
 restore_vacuum_error_info(LVRelState *vacrel,

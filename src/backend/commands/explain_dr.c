@@ -41,6 +41,9 @@ typedef struct SerializeDestReceiver
 	MemoryContext tmpcontext;	/* per-row temporary memory context */
 	StringInfoData buf;			/* buffer to hold the constructed message */
 	SerializeMetrics metrics;	/* collected metrics */
+	Instrumentation *query_instr;	/* parent instrumentation to accumulate to */
+	BaseInstrumentation *instr; /* per-tuple measurement, a child of
+								 * query_instr */
 } SerializeDestReceiver;
 
 /*
@@ -110,15 +113,10 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContext oldcontext;
 	StringInfo	buf = &myState->buf;
 	int			natts = typeinfo->natts;
-	instr_time	start,
-				end;
-	BufferUsage instr_start;
+	BaseInstrumentation *instr = myState->instr;
 
-	/* only measure time, buffers if requested */
-	if (myState->es->timing)
-		INSTR_TIME_SET_CURRENT(start);
-	if (myState->es->buffers)
-		instr_start = pgBufferUsage;
+	/* Start per-tuple measurement */
+	InstrStartBase(instr);
 
 	/* Set or update my derived attribute info, if needed */
 	if (myState->attrinfo != typeinfo || myState->nattrs != natts)
@@ -186,18 +184,8 @@ serializeAnalyzeReceive(TupleTableSlot *slot, DestReceiver *self)
 	MemoryContextSwitchTo(oldcontext);
 	MemoryContextReset(myState->tmpcontext);
 
-	/* Update timing data */
-	if (myState->es->timing)
-	{
-		INSTR_TIME_SET_CURRENT(end);
-		INSTR_TIME_ACCUM_DIFF(myState->metrics.timeSpent, end, start);
-	}
-
-	/* Update buffer metrics */
-	if (myState->es->buffers)
-		BufferUsageAccumDiff(&myState->metrics.bufferUsage,
-							 &pgBufferUsage,
-							 &instr_start);
+	/* Stop per-tuple measurement */
+	InstrStopBase(instr);
 
 	return true;
 }
@@ -209,6 +197,7 @@ static void
 serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 {
 	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+	int			instrument_options = 0;
 
 	Assert(receiver->es != NULL);
 
@@ -233,9 +222,20 @@ serializeAnalyzeStartup(DestReceiver *self, int operation, TupleDesc typeinfo)
 	/* The output buffer is re-used across rows, as in printtup.c */
 	initStringInfo(&receiver->buf);
 
-	/* Initialize results counters */
+	/* Initialize metrics */
 	memset(&receiver->metrics, 0, sizeof(SerializeMetrics));
-	INSTR_TIME_SET_ZERO(receiver->metrics.timeSpent);
+
+	/*
+	 * Set up the per-tuple instrumentation as a child of the query
+	 * instrumentation, so the usage measured below is part of the query's
+	 * total, also on error.
+	 */
+	Assert(receiver->query_instr != NULL);
+	if (receiver->es->timing)
+		instrument_options |= INSTRUMENT_TIMER;
+	if (receiver->es->buffers)
+		instrument_options |= INSTRUMENT_BUFFERS;
+	receiver->instr = InstrAllocChild(receiver->query_instr, instrument_options);
 }
 
 /*
@@ -245,6 +245,13 @@ static void
 serializeAnalyzeShutdown(DestReceiver *self)
 {
 	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+
+	/*
+	 * Keep a copy of what we measured in the metrics, which outlive the
+	 * query's instrumentation context.  The entry stays registered with the
+	 * Instrumentation, whose total includes it (see InstrPassOnUsage).
+	 */
+	receiver->metrics.instr = *receiver->instr;
 
 	if (receiver->finfos)
 		pfree(receiver->finfos);
@@ -290,6 +297,23 @@ CreateExplainSerializeDestReceiver(ExplainState *es)
 }
 
 /*
+ * Set the query instrumentation that a serialize receiver accumulates to.
+ *
+ * Must be called after ExecutorStart has created the instrumentation and
+ * before the query runs.  A no-op for other receivers.
+ */
+void
+SetExplainSerializeQueryInstr(DestReceiver *self, Instrumentation *instr)
+{
+	SerializeDestReceiver *receiver = (SerializeDestReceiver *) self;
+
+	if (receiver->pub.mydest != DestExplainSerialize)
+		return;
+
+	receiver->query_instr = instr;
+}
+
+/*
  * GetSerializationMetrics - collect metrics
  *
  * We have to be careful here since the receiver could be an IntoRel
@@ -305,7 +329,6 @@ GetSerializationMetrics(DestReceiver *dest)
 		return ((SerializeDestReceiver *) dest)->metrics;
 
 	memset(&empty, 0, sizeof(SerializeMetrics));
-	INSTR_TIME_SET_ZERO(empty.timeSpent);
 
 	return empty;
 }

@@ -261,6 +261,7 @@ Barrier
 BaseBackupCmd
 BaseBackupTargetHandle
 BaseBackupTargetType
+BaseInstrumentation
 BatchMVCCState
 BeginDirectModify_function
 BeginForeignInsert_function
@@ -804,9 +805,12 @@ ExplainExtensionOption
 ExplainForeignModify_function
 ExplainForeignScan_function
 ExplainFormat
+ExplainNodeUsage
+ExplainNodeUsageContext
 ExplainOneQuery_hook_type
 ExplainOptionGUCCheckHandler
 ExplainOptionHandler
+ExplainPreScanContext
 ExplainSerializeOption
 ExplainState
 ExplainStmt
@@ -1328,6 +1332,7 @@ IndexScanDescData
 IndexScanHeapData
 IndexScanInstrumentation
 IndexScanState
+IndexScanWorkerInstrumentation
 IndexStateFlagsAction
 IndexStmt
 IndexTuple
@@ -1354,6 +1359,8 @@ InjectionPointSharedState
 InjectionPointsCtl
 InlineCodeBlock
 InsertStmt
+InstrStackState
+InstrUsage
 Instrumentation
 Int128AggState
 Int8TransTypeData
