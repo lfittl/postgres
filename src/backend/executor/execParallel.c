@@ -1132,11 +1132,13 @@ ExecParallelRetrieveInstrumentation(PlanState *planstate,
 	/*
 	 * Store the per-worker detail, for EXPLAIN to combine with the leader's
 	 * own per-node entry at display time.  The leader's entry is left alone:
-	 * it only describes the leader's activity.
+	 * it only describes the leader's activity.  The buffer/WAL usage in here
+	 * is already part of the totals each worker reported (see
+	 * ExecParallelFinish), so nothing is imported into the query entry.
 	 *
-	 * Worker instrumentation should be allocated in the same context as the
-	 * regular instrumentation information, which is the per-query context.
-	 * Switch into per-query memory context.
+	 * Ensure worker instrumentation is allocated in the per-query context. We
+	 * don't need to place this in the instrumentation context since no more
+	 * stack-based instrumentation work is being done.
 	 */
 	oldcontext = MemoryContextSwitchTo(planstate->state->es_query_cxt);
 	ibytes = mul_size(instrumentation->num_workers, sizeof(NodeInstrumentation));
@@ -1245,6 +1247,7 @@ ExecParallelFinish(ParallelExecutorInfo *pei)
 {
 	int			nworkers = pei->pcxt->nworkers_launched;
 	int			i;
+	bool		shown_per_node;
 
 	/* Make this be a no-op if called twice in a row. */
 	if (pei->finished)
@@ -1279,10 +1282,17 @@ ExecParallelFinish(ParallelExecutorInfo *pei)
 
 	/*
 	 * Next, accumulate buffer/WAL usage.  (This must wait for the workers to
-	 * finish, or we might get incomplete data.)
+	 * finish, or we might get incomplete data.)  The totals each worker
+	 * reports cover everything it did, including what its plan nodes did.
+	 * With per-node buffer/WAL usage, EXPLAIN shows that with the plan nodes,
+	 * from the per-node copies retrieved later, so it must not be added to
+	 * the current stack entry as well, see InstrAccumParallelQuery.
 	 */
+	shown_per_node = (pei->planstate->state->es_instrument &
+					  (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
 	for (i = 0; i < nworkers; i++)
-		InstrAccumParallelQuery(&pei->buffer_usage[i], &pei->wal_usage[i]);
+		InstrAccumParallelQuery(&pei->buffer_usage[i], &pei->wal_usage[i],
+								shown_per_node);
 
 	pei->finished = true;
 }

@@ -820,9 +820,11 @@ ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 	}
 
 	/*
-	 * The executor keeps leader and worker stats apart, while EXPLAIN shows
-	 * every node with both combined.  Compute that up front, as ExplainNode
-	 * prints a node before recursing into its children.
+	 * The executor keeps leader and worker stats apart, and its per-node
+	 * buffer/WAL counters only cover each node's own activity, while EXPLAIN
+	 * shows every node combined and inclusive of its children.  Compute that
+	 * up front, as ExplainNode prints a node before recursing into its
+	 * children.
 	 */
 	if (queryDesc->planstate->instrument)
 		ExplainComputeNodeInstr(es, queryDesc->planstate, &prescan);
@@ -2329,7 +2331,7 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		}
 	}
 
-	/* Show buffer/WAL usage, leader and workers combined */
+	/* Show buffer/WAL usage, leader and workers combined, including children */
 	if (planstate->instrument && (es->buffers || es->wal))
 	{
 		ExplainNodeInstrumentation *instr = ExplainGetNodeInstr(es, planstate);
@@ -5319,31 +5321,45 @@ ExplainCustomChildren(CustomScanState *css, List *ancestors, ExplainState *es)
 		ExplainNode((PlanState *) lfirst(cell), ancestors, label, NULL, es);
 }
 
+/* Walker context for ExplainComputeNodeInstr */
+typedef struct ExplainNodeInstrContext
+{
+	ExplainState *es;
+	ExplainNodeInstrumentation *parent;
+} ExplainNodeInstrContext;
+
 /*
- * Compute the combined instrumentation EXPLAIN shows for every plan node.
+ * Compute the combined instrumentation EXPLAIN shows for every plan node,
+ * with buffer/WAL usage inclusive of children.
  */
 static void
 ExplainComputeNodeInstr(ExplainState *es, PlanState *planstate,
 						ExplainPreScanContext *prescan)
 {
+	ExplainNodeInstrContext ctx;
+
 	Assert(prescan->max_plan_node_id >= 0);
 
 	es->node_instr_size = prescan->max_plan_node_id + 1;
 	es->node_instr = palloc0_array(ExplainNodeInstrumentation, es->node_instr_size);
 
-	(void) ExplainComputeNodeInstr_walker(planstate, es);
+	ctx.es = es;
+	ctx.parent = NULL;
+	(void) ExplainComputeNodeInstr_walker(planstate, &ctx);
 }
 
 static bool
 ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 {
-	ExplainState *es = (ExplainState *) context;
+	ExplainNodeInstrContext *ctx = (ExplainNodeInstrContext *) context;
+	ExplainNodeInstrContext childctx;
 	ExplainNodeInstrumentation *instr;
+	ExplainNodeInstrumentation *parent = ctx->parent;
 
 	if (planstate == NULL)
 		return false;
 
-	instr = &es->node_instr[planstate->plan->plan_node_id];
+	instr = &ctx->es->node_instr[planstate->plan->plan_node_id];
 
 	/*
 	 * Several SubPlan expressions can reference the same physical subplan,
@@ -5380,8 +5396,52 @@ ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 		}
 	}
 
-	return planstate_tree_walker(planstate, ExplainComputeNodeInstr_walker,
-								 context);
+	/* Children first, so this node's entry is complete before we add it up */
+	childctx.es = ctx->es;
+	childctx.parent = instr;
+	(void) planstate_tree_walker(planstate, ExplainComputeNodeInstr_walker,
+								 &childctx);
+
+	/* Top level node, we're done */
+	if (!parent)
+		return false;
+
+	/*
+	 * The executor leaves per-node buffer/WAL counters exclusive (see
+	 * README.instrument), so add this node's subtree total to its parent.
+	 *
+	 * A subplan is treated like any other child, and is thus included in the
+	 * node it is printed under and the nodes above it, prioritizing display
+	 * consistency over representing where activity happened.  Note this means
+	 * that a node reading from the subplan, such as a CTE Scan, does not
+	 * include the subplan's buffer/WAL usage, even though it does include its
+	 * time.
+	 */
+	BufferUsageAdd(&parent->combined.instr.bufusage,
+				   &instr->combined.instr.bufusage);
+	WalUsageAdd(&parent->combined.instr.walusage,
+				&instr->combined.instr.walusage);
+
+	/*
+	 * Likewise for the per-worker details, which the workers report as
+	 * exclusive numbers, and which thus need to be summed over the subtree.
+	 * Below a Gather every node has them, for the same set of workers, while
+	 * the Gather itself and the nodes above it have none.
+	 */
+	if (parent->num_workers > 0)
+	{
+		Assert(instr->num_workers == parent->num_workers);
+
+		for (int n = 0; n < parent->num_workers; n++)
+		{
+			BufferUsageAdd(&parent->worker_bufusage[n],
+						   &instr->worker_bufusage[n]);
+			WalUsageAdd(&parent->worker_walusage[n],
+						&instr->worker_walusage[n]);
+		}
+	}
+
+	return false;
 }
 
 /*

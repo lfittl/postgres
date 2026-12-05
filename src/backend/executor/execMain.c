@@ -97,6 +97,17 @@ static void ReportNotNullViolationError(ResultRelInfo *resultRelInfo,
 
 /* end of local decls */
 
+/*
+ * Do the plan nodes of this query go on the instrumentation stack?  If so,
+ * every call into the executor that may run them must be bracketed by an
+ * instrumentation run, see InstrRunStart.
+ */
+static inline bool
+ExecNeedsInstrRun(EState *estate)
+{
+	return (estate->es_instrument & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
+}
+
 
 /* ----------------------------------------------------------------
  *		ExecutorStart
@@ -248,6 +259,14 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
 	estate->es_top_eflags = eflags;
 	estate->es_instrument = queryDesc->instrument_options;
+
+	/*
+	 * Set up the query's instrumentation entry when per-node instrumentation
+	 * is requested (EXPLAIN ANALYZE).  It owns the plan nodes' entries, which
+	 * do not live in the per-query memory, see InstrQueryAlloc.
+	 */
+	if (queryDesc->instrument_options)
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options);
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
@@ -343,6 +362,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
 		InstrStart(queryDesc->query_instr);
+	if (ExecNeedsInstrRun(estate))
+		InstrRunStart(estate->es_query_instr);
 
 	/*
 	 * extract information from the query descriptor and the query feature.
@@ -393,6 +414,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	if (sendTuples)
 		dest->rShutdown(dest);
 
+	if (ExecNeedsInstrRun(estate))
+		InstrRunStop();
 	if (queryDesc->query_instr)
 		InstrStop(queryDesc->query_instr);
 
@@ -445,6 +468,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
 		InstrStart(queryDesc->query_instr);
+	if (ExecNeedsInstrRun(estate))
+		InstrRunStart(estate->es_query_instr);
 
 	/* Run ModifyTable nodes to completion */
 	ExecPostprocessPlan(estate);
@@ -453,6 +478,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	if (!(estate->es_top_eflags & EXEC_FLAG_SKIP_TRIGGERS))
 		AfterTriggerEndQuery(estate);
 
+	if (ExecNeedsInstrRun(estate))
+		InstrRunStop();
 	if (queryDesc->query_instr)
 		InstrStop(queryDesc->query_instr);
 
@@ -486,6 +513,8 @@ void
 standard_ExecutorEnd(QueryDesc *queryDesc)
 {
 	EState	   *estate;
+	QueryInstrumentation *query_instr;
+	bool		instr_run;
 	MemoryContext oldcontext;
 
 	/* sanity checks */
@@ -494,6 +523,15 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	estate = queryDesc->estate;
 
 	Assert(estate != NULL);
+
+	/*
+	 * Shutting down the plan may still do work that the entry that is current
+	 * should know about, e.g. import what parallel workers did.
+	 */
+	query_instr = estate->es_query_instr;
+	instr_run = ExecNeedsInstrRun(estate);
+	if (instr_run)
+		InstrRunStart(estate->es_query_instr);
 
 	if (estate->es_parallel_workers_to_launch > 0)
 		pgstat_update_parallel_workers_stats((PgStat_Counter) estate->es_parallel_workers_to_launch,
@@ -528,6 +566,17 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	 * everything the executor has allocated.
 	 */
 	FreeExecutorState(estate);
+
+	if (instr_run)
+		InstrRunStop();
+
+	/*
+	 * Release the query entry and the instrumentation of plan nodes, which do
+	 * not live in the per-query memory.  Whoever wanted to look at them had
+	 * to do so before calling us.
+	 */
+	if (query_instr)
+		InstrQueryFree(query_instr);
 
 	/* Reset queryDesc fields that no longer point to anything */
 	queryDesc->tupDesc = NULL;
@@ -3095,13 +3144,18 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
 	rcestate->es_queryEnv = parentestate->es_queryEnv;
 
 	/*
+	 * es_instrument and es_query_instr must NOT be copied. EPQ is intended to
+	 * be called from within other plan nodes, and we already track things on
+	 * those plan nodes themselves, if needed.
+	 */
+
+	/*
 	 * ResultRelInfos needed by subplans are initialized from scratch when the
 	 * subplans themselves are initialized.
 	 */
 	rcestate->es_result_relations = NULL;
 	/* es_trig_target_relations must NOT be copied */
 	rcestate->es_top_eflags = parentestate->es_top_eflags;
-	rcestate->es_instrument = parentestate->es_instrument;
 	/* es_auxmodifytables must NOT be copied */
 
 	/*
