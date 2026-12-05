@@ -1346,7 +1346,8 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 				  Relation resultRelationDesc,
 				  Index resultRelationIndex,
 				  ResultRelInfo *partition_root_rri,
-				  int instrument_options)
+				  int instrument_options,
+				  QueryInstrumentation *qinstr)
 {
 	MemSet(resultRelInfo, 0, sizeof(ResultRelInfo));
 	resultRelInfo->type = T_ResultRelInfo;
@@ -1368,7 +1369,11 @@ InitResultRelInfo(ResultRelInfo *resultRelInfo,
 		resultRelInfo->ri_TrigWhenExprs = (ExprState **)
 			palloc0_array(ExprState *, n);
 		if (instrument_options)
-			resultRelInfo->ri_TrigInstrument = InstrAllocTrigger(n, instrument_options);
+		{
+			/* the trigger entries are child entries of the query's entry */
+			Assert(qinstr != NULL);
+			resultRelInfo->ri_TrigInstrument = InstrAllocTrigger(qinstr, n, instrument_options);
+		}
 	}
 	else
 	{
@@ -1506,7 +1511,8 @@ ExecGetTriggerResultRel(EState *estate, Oid relid,
 					  rel,
 					  0,		/* dummy rangetable index */
 					  rootRelInfo,
-					  estate->es_instrument);
+					  estate->es_instrument,
+					  estate->es_query_instr);
 	estate->es_trig_target_relations =
 		lappend(estate->es_trig_target_relations, rInfo);
 	MemoryContextSwitchTo(oldcontext);
@@ -1567,9 +1573,14 @@ ExecGetAncestorResultRels(EState *estate, ResultRelInfo *resultRelInfo)
 			ancRel = table_open(ancOid, NoLock);
 			rInfo = makeNode(ResultRelInfo);
 
-			/* dummy rangetable index */
-			InitResultRelInfo(rInfo, ancRel, 0, NULL,
-							  estate->es_instrument);
+			/*
+			 * Dummy rangetable index, and no trigger instrumentation: these
+			 * ResultRelInfos are only used to queue AFTER triggers (see
+			 * ExecCrossPartitionUpdateForeignKey).  When those fire, the
+			 * relation is looked up again via ExecGetTriggerResultRel, and
+			 * the ResultRelInfo found there carries the instrumentation.
+			 */
+			InitResultRelInfo(rInfo, ancRel, 0, NULL, 0, NULL);
 			ancResultRels = lappend(ancResultRels, rInfo);
 		}
 		ancResultRels = lappend(ancResultRels, rootRelInfo);

@@ -827,25 +827,26 @@ InstrAggNode(NodeInstrumentation *dst, NodeInstrumentation *add)
 /*
  * Trigger instrumentation handling
  *
- * Only the time spent in a trigger and the number of times it fired are
- * tracked per trigger.  A trigger has no stack entry of its own, so its
- * buffer/WAL usage is recorded in whichever entry is current while it runs:
- * the plan node that fired it for BEFORE and INSTEAD OF triggers, and the
- * query entry for AFTER triggers, which run once the plan has completed.
+ * Besides the time spent in a trigger and the number of times it fired, its
+ * buffer/WAL usage is tracked when requested.  For that, the trigger's entry
+ * goes on the instrumentation stack while the trigger runs, like that of a
+ * plan node, and is a child entry of the query's entry like it.  Its counters are thus not included in the plan node that fired
+ * the trigger.
+ *
+ * Triggers of an instrumented query fire while the executor runs it, i.e.
+ * within an instrumentation run (see InstrRunStart).
  */
 TriggerInstrumentation *
-InstrAllocTrigger(int n, int instrument_options)
+InstrAllocTrigger(QueryInstrumentation *qinstr, int n, int instrument_options)
 {
-	TriggerInstrumentation *tginstr = palloc0_array(TriggerInstrumentation, n);
+	TriggerInstrumentation *tginstr;
 	int			i;
 
-	/*
-	 * Only request timing: the buffer/WAL usage of a trigger is recorded in
-	 * whichever entry is current while it runs.
-	 */
+	tginstr = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+									 n * sizeof(TriggerInstrumentation));
+
 	for (i = 0; i < n; i++)
-		InstrInitOptions(&tginstr[i].instr,
-						 instrument_options & INSTRUMENT_TIMER);
+		InstrInitOptions(&tginstr[i].instr, instrument_options);
 
 	return tginstr;
 }
@@ -853,8 +854,6 @@ InstrAllocTrigger(int n, int instrument_options)
 void
 InstrStartTrigger(TriggerInstrumentation *tginstr)
 {
-	Assert(!tginstr->instr.need_stack);
-
 	InstrStart(&tginstr->instr);
 }
 

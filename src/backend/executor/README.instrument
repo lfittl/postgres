@@ -50,6 +50,10 @@ shows by summing up each subtree when it prints the plan.
 
 When the stack is empty the current entry is instr_sink, which nobody reads.
 
+Triggers get an entry of their own as well (TriggerInstrumentation), which
+is pushed while the trigger runs.  What a trigger does is thus shown with
+the trigger, and is not included in the plan node that fired it.
+
 Nothing is ever computed from the node entries other than what EXPLAIN
 displays.  In particular, statement totals do not depend on them.
 
