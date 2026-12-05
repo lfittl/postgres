@@ -76,6 +76,24 @@ node, whose counters thus do include the queries it ran.  The child entries
 themselves are left as they are: EXPLAIN computes the inclusive numbers it
 shows by summing up each subtree when it prints the plan.
 
+A query can also be run in several steps: each FETCH from a cursor runs the
+cursor's query a bit further, with other statements running in between.
+Whoever starts such a query passes EXEC_FLAG_INSTR_EACH_RUN, for which the
+executor has its query entry pass on its usage whenever it is stopped at the
+end of a step, so that the activity of each step goes to whatever ran it, as
+it would without the entry.  To keep this cheap for a query that is run in
+many small steps, only the child entries that were pushed during the step
+are visited, as recognized by their touched flag.  Their counters, and the
+entry's own, are zeroed once passed on, with what was passed on so far kept
+aside, and put back when the entry is finalized.  Thus, the counters of such
+an entry and of its child entries only hold their totals once the entry is
+finalized, which is when consumers read them anyway.
+
+A lazily evaluated set-returning SQL function is run this way as well: it
+returns one row per call, and if its caller stops reading early, its query
+is only shut down when the calling query ends, which is too late for that
+query's instrumentation.
+
 Not every entry goes on the stack.  One that only measures time is never
 pushed, as time is measured independently of the stack.  Plain
 Instrumentation entries are not pushed either: they still take snapshots of
@@ -157,6 +175,11 @@ Rules
 
 * A query entry's own counters only include its children once it has been
   finalized.
+
+* Read a child entry's counters, e.g. those of a plan node, only once its
+  query entry has been finalized.  Until then, the child entries of a query
+  that passes on its usage after each run, e.g. a cursor's, only hold what
+  has not been passed on yet, see InstrQueryPassOnEachRun.
 
 * Allocate child entries with InstrAllocNode, which places them in their
   query entry's memory context.
