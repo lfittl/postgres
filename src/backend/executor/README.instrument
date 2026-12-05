@@ -1,0 +1,155 @@
+src/backend/executor/README.instrument
+
+Instrumentation
+===============
+
+The instrumentation subsystem measures time, buffer usage and WAL activity
+of query execution and similar work, for use by EXPLAIN ANALYZE, modules
+like pg_stat_statements, and other consumers.
+
+Buffer and WAL usage is counted in two places at once, which serve different
+purposes and are deliberately kept independent of each other:
+
+* global counters, from which the totals of statements, and of any other
+  section of code, are computed;
+
+* the current entry of the instrumentation stack, which says what each plan
+  node of a query did.
+
+Every counter update (see the INSTR_BUFUSAGE_* and INSTR_WALUSAGE_* macros)
+writes both.
+
+
+Statement Totals
+----------------
+
+pgBufferUsage and pgWalUsage are running totals for the backend that are
+never reset.  To measure a statement, or any other section of code, as a
+whole, a copy is taken before it and subtracted from the counters afterwards.
+That is what a QueryInstrumentation does in InstrQueryStart and
+InstrQueryStop.  Consumers read the result with InstrTotalUsage().
+
+Such a measurement includes everything that happened in between, whoever
+caused it, so nested statements are included in the statement that ran them
+without anything having to be passed on.  It is also unaffected by errors:
+there is nothing to clean up, and whoever is still interested after an error
+subtracts the same way.
+
+
+Per-Node Usage
+--------------
+
+Diffing the global counters around every call of every plan node is too
+expensive.  A plan node entry (NodeInstrumentation with buffer or WAL usage
+requested) is instead pushed onto the instrumentation stack while the node
+runs, and the counter updates go to the entry on top of the stack directly.
+Pushing and popping does not add anything up, so a node's counters are
+exclusive: they hold what happened while the node itself was current, not
+what the nodes below it did.  EXPLAIN computes the inclusive numbers it
+shows by summing up each subtree when it prints the plan.
+
+When the stack is empty the current entry is instr_sink, which nobody reads.
+
+Triggers get an entry of their own as well (TriggerInstrumentation), which
+is pushed while the trigger runs.  What a trigger does is thus shown with
+the trigger, and is not included in the plan node that fired it.
+
+Nothing is ever computed from the node entries other than what EXPLAIN
+displays.  In particular, statement totals do not depend on them.
+
+
+Instrumentation Runs
+--------------------
+
+A query can be run by a plan node of another query, e.g. through a function.
+If the inner query has node entries of its own, they take the activity away
+from the calling node, which is supposed to include it.
+
+Therefore the executor brackets every call into a query that has node
+entries on the stack (ExecutorRun, ExecutorFinish, ExecutorEnd) with an
+instrumentation run.  InstrRunStart remembers the global counters and makes
+instr_sink current; InstrRunStop makes the previous entry current again and
+adds to it what the global counters advanced by, i.e. everything the call
+did, whichever entry recorded it, and what its parallel workers did.  (Making instr_sink current in between
+keeps activity outside of the inner query's nodes from reaching the calling
+node twice.)
+
+Since the calling node is given what each call did, a cursor needs nothing
+special: each fetch is a call of its own, and is attributed to whatever ran
+it.
+
+A query without node entries on the stack needs no run: its activity goes
+straight to the entry that is current while it runs.
+
+
+Abort Safety
+------------
+
+An error can abandon a query at any point, leaving its entries on the stack
+and its runs open.  The abort of the (sub)transaction ends the runs that
+were started within it (AtAbort_Instrumentation, AtSubAbort_Instrumentation),
+in the same way InstrRunStop would have: the stack is reset to where it was
+when the outermost of those runs started, and the entry that is current
+again, which belongs to code that keeps running, is given what happened
+since.  A plan node that ran a statement which failed, with the error caught
+further up, thus shows exactly what it would have shown had the statement
+not been instrumented per node.
+
+This is done first thing in the abort, so that what the abort itself does
+is no longer recorded in an entry of the failed query.
+
+Rule following from this:
+
+* Entries may only be pushed onto the stack within a run.
+
+
+Memory
+------
+
+An entry of a failed query stays current from the time the error is thrown
+until the abort of the (sub)transaction resets the stack, and error cleanup
+code that runs in between, e.g. in a PG_CATCH block, may release the memory
+of the query.  The entries that go on the stack therefore cannot live in the
+per-query memory.
+
+Instead, the executor sets up a QueryInstrumentation for a statement that is
+instrumented per plan node, which owns those entries as its child entries.
+It is allocated on its own in TopMemoryContext and registered with the
+resource owner right away.  Its child entries go into a memory context of
+their own, below TopMemoryContext, which is created when the first one is
+allocated.  The entry is released along with that context, by the executor
+in ExecutorEnd, or by the resource owner on abort, which is after the stack
+has been reset.
+
+As a last line of defense, releasing a QueryInstrumentation ends any run of
+its entries that is still open, so that the stack can never point into
+memory that has been freed, whatever order error cleanup happens in.
+
+
+Parallel Query
+--------------
+
+A parallel worker reports its total buffer and WAL usage to the leader when
+it is done, measured by diffing its own global counters.
+
+Each worker also reports its own activity to the cumulative statistics
+system, so the leader must never count it as its own.  pgBufferUsage and
+pgWalUsage therefore only ever hold what the process did itself, and can be
+reported as they are.  What a leader imports from its workers goes to a
+second set of global counters, pgWorkerBufferUsage and pgWorkerWalUsage
+(InstrAccumParallelQuery).  A QueryInstrumentation diffs those the same way
+as the process' own counters, into a separate worker part, and consumers
+read the complete totals, own activity and worker part, through
+InstrTotalUsage().  As with the process' own activity, this needs nothing
+to be passed on between nested statements, and is unaffected by errors.
+
+With per-node instrumentation, a worker also reports its per-node
+statistics, which the leader keeps apart from its own node entries; EXPLAIN
+combines the two when it prints the plan.  As that already shows what the
+workers did with the nodes they ran, the totals imported for such a query
+are not added to the current stack entry, typically the Gather node.  For a
+query without node entries on the stack they are, so that they show up with
+the plan node that ran the query, like its own activity: stack entries are
+for display only, so adding worker activity to them is harmless.  The node
+that ran a query with node entries is given its workers' usage when the run
+ends, as a run remembers both sets of global counters.

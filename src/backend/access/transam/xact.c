@@ -40,6 +40,7 @@
 #include "commands/tablecmds.h"
 #include "commands/trigger.h"
 #include "common/pg_prng.h"
+#include "executor/instrument.h"
 #include "executor/spi.h"
 #include "libpq/be-fsstubs.h"
 #include "libpq/pqsignal.h"
@@ -2873,6 +2874,13 @@ AbortTransaction(void)
 	TransactionId latestXid;
 	bool		is_parallel_worker;
 
+	/*
+	 * Reset the instrumentation stack first: its current entry may belong to
+	 * a query whose memory is released below, and the cleanup itself can
+	 * touch buffers and write WAL.
+	 */
+	AtAbort_Instrumentation();
+
 	/* Prevent cancel/die interrupt while cleaning up */
 	HOLD_INTERRUPTS();
 
@@ -5345,6 +5353,9 @@ static void
 AbortSubTransaction(void)
 {
 	TransactionState s = CurrentTransactionState;
+
+	/* Reset the instrumentation stack first, see AbortTransaction */
+	AtSubAbort_Instrumentation(s->nestingLevel);
 
 	/* Prevent cancel/die interrupt while cleaning up */
 	HOLD_INTERRUPTS();

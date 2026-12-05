@@ -64,6 +64,13 @@ explain_per_node_hook_type explain_per_node_hook = NULL;
  */
 #define BYTES_TO_KILOBYTES(b) (((b) + 1023) / 1024)
 
+/* What ExplainPreScanNode collects about a planstate tree */
+typedef struct ExplainPreScanContext
+{
+	Bitmapset  *rels_used;		/* RTEs referenced by the plan */
+	int			max_plan_node_id;	/* highest plan_node_id in the tree */
+} ExplainPreScanContext;
+
 static void ExplainOneQuery(Query *query, int cursorOptions,
 							IntoClause *into, ExplainState *es,
 							ParseState *pstate, ParamListInfo params);
@@ -74,7 +81,7 @@ static void ExplainPrintSerialize(ExplainState *es,
 static void report_triggers(ResultRelInfo *rInfo, bool show_relname,
 							ExplainState *es);
 static double elapsed_time(instr_time *starttime);
-static bool ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used);
+static bool ExplainPreScanNode(PlanState *planstate, void *context);
 static void ExplainNode(PlanState *planstate, List *ancestors,
 						const char *relationship, const char *plan_name,
 						ExplainState *es);
@@ -149,7 +156,7 @@ static void show_instrumentation_count(const char *qlabel, int which,
 static void show_foreignscan_info(ForeignScanState *fsstate, ExplainState *es);
 static const char *explain_get_index_name(Oid indexId);
 static bool peek_buffer_usage(ExplainState *es, const BufferUsage *usage);
-static void show_buffer_usage(ExplainState *es, const BufferUsage *usage);
+static void show_buffer_usage(ExplainState *es, const BufferUsage *usage, const char *title);
 static void show_wal_usage(ExplainState *es, const WalUsage *usage);
 static void show_memory_counters(ExplainState *es,
 								 const MemoryContextCounters *mem_counters);
@@ -168,6 +175,11 @@ static void ExplainSubPlans(List *plans, List *ancestors,
 							const char *relationship, ExplainState *es);
 static void ExplainCustomChildren(CustomScanState *css,
 								  List *ancestors, ExplainState *es);
+static void ExplainComputeNodeInstr(ExplainState *es, PlanState *planstate,
+									ExplainPreScanContext *prescan);
+static bool ExplainComputeNodeInstr_walker(PlanState *planstate, void *context);
+static ExplainNodeInstrumentation *ExplainGetNodeInstr(ExplainState *es,
+													   PlanState *planstate);
 static ExplainWorkersState *ExplainCreateWorkersState(int num_workers);
 static void ExplainOpenWorker(int n, ExplainState *es);
 static void ExplainCloseWorker(int n, ExplainState *es);
@@ -329,13 +341,17 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 						 QueryEnvironment *queryEnv)
 {
 	PlannedStmt *plan;
-	instr_time	planstart,
-				planduration;
-	BufferUsage bufusage_start,
-				bufusage;
+	QueryInstrumentation instr;
+	BufferUsage bufusage;
+	int			instrument_options = INSTRUMENT_TIMER;
 	MemoryContextCounters mem_counters;
 	MemoryContext planner_ctx = NULL;
 	MemoryContext saved_ctx = NULL;
+
+	if (es->buffers)
+		instrument_options |= INSTRUMENT_BUFFERS;
+
+	InstrQueryInit(&instr, instrument_options);
 
 	if (es->memory)
 	{
@@ -353,15 +369,13 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 		saved_ctx = MemoryContextSwitchTo(planner_ctx);
 	}
 
-	if (es->buffers)
-		bufusage_start = pgBufferUsage;
-	INSTR_TIME_SET_CURRENT(planstart);
+	InstrQueryStart(&instr);
 
 	/* plan the query */
 	plan = pg_plan_query(query, queryString, cursorOptions, params, es);
 
-	INSTR_TIME_SET_CURRENT(planduration);
-	INSTR_TIME_SUBTRACT(planduration, planstart);
+	InstrQueryStop(&instr);
+	InstrTotalUsage(&instr, &bufusage, NULL);
 
 	if (es->memory)
 	{
@@ -369,16 +383,9 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 		MemoryContextMemConsumed(planner_ctx, &mem_counters);
 	}
 
-	/* calc differences of buffer counters. */
-	if (es->buffers)
-	{
-		memset(&bufusage, 0, sizeof(BufferUsage));
-		BufferUsageAccumDiff(&bufusage, &pgBufferUsage, &bufusage_start);
-	}
-
 	/* run it (if needed) and produce output */
 	ExplainOnePlan(plan, into, es, queryString, params, queryEnv,
-				   &planduration, (es->buffers ? &bufusage : NULL),
+				   &instr.instr.total, (es->buffers ? &bufusage : NULL),
 				   es->memory ? &mem_counters : NULL);
 }
 
@@ -620,7 +627,7 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 		}
 
 		if (bufusage)
-			show_buffer_usage(es, bufusage);
+			show_buffer_usage(es, bufusage, NULL);
 
 		if (mem_counters)
 			show_memory_counters(es, mem_counters);
@@ -768,7 +775,7 @@ ExplainPrintSettings(ExplainState *es)
 void
 ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 {
-	Bitmapset  *rels_used = NULL;
+	ExplainPreScanContext prescan = {.max_plan_node_id = -1};
 	PlanState  *ps;
 	ListCell   *lc;
 
@@ -776,11 +783,14 @@ ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 	Assert(queryDesc->plannedstmt != NULL);
 	es->pstmt = queryDesc->plannedstmt;
 	es->rtable = queryDesc->plannedstmt->rtable;
-	ExplainPreScanNode(queryDesc->planstate, &rels_used);
-	es->rtable_names = select_rtable_names_for_explain(es->rtable, rels_used);
+	ExplainPreScanNode(queryDesc->planstate, &prescan);
+	es->rtable_names = select_rtable_names_for_explain(es->rtable,
+													   prescan.rels_used);
 	es->deparse_cxt = deparse_context_for_plan_tree(queryDesc->plannedstmt,
 													es->rtable_names);
 	es->printed_subplans = NULL;
+	es->node_instr = NULL;
+	es->node_instr_size = 0;
 	es->rtable_size = list_length(es->rtable);
 	foreach(lc, es->rtable)
 	{
@@ -808,6 +818,17 @@ ExplainPrintPlan(ExplainState *es, QueryDesc *queryDesc)
 		ps = outerPlanState(ps);
 		es->hide_workers = true;
 	}
+
+	/*
+	 * The executor keeps leader and worker stats apart, and its per-node
+	 * buffer/WAL counters only cover each node's own activity, while EXPLAIN
+	 * shows every node combined and inclusive of its children.  Compute that
+	 * up front, as ExplainNode prints a node before recursing into its
+	 * children.
+	 */
+	if (queryDesc->planstate->instrument)
+		ExplainComputeNodeInstr(es, queryDesc->planstate, &prescan);
+
 	ExplainNode(ps, NIL, NULL, NULL, es);
 
 	/*
@@ -1026,7 +1047,7 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 		ExplainIndentText(es);
 		if (es->timing)
 			appendStringInfo(es->str, "Serialization: time=%.3f ms  output=" UINT64_FORMAT "kB  format=%s\n",
-							 1000.0 * INSTR_TIME_GET_DOUBLE(metrics->timeSpent),
+							 1000.0 * INSTR_TIME_GET_DOUBLE(metrics->instr.instr.total),
 							 BYTES_TO_KILOBYTES(metrics->bytesSent),
 							 format);
 		else
@@ -1034,10 +1055,10 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 							 BYTES_TO_KILOBYTES(metrics->bytesSent),
 							 format);
 
-		if (es->buffers && peek_buffer_usage(es, &metrics->bufferUsage))
+		if (es->buffers && peek_buffer_usage(es, &metrics->instr.instr.bufusage))
 		{
 			es->indent++;
-			show_buffer_usage(es, &metrics->bufferUsage);
+			show_buffer_usage(es, &metrics->instr.instr.bufusage, NULL);
 			es->indent--;
 		}
 	}
@@ -1045,13 +1066,13 @@ ExplainPrintSerialize(ExplainState *es, SerializeMetrics *metrics)
 	{
 		if (es->timing)
 			ExplainPropertyFloat("Time", "ms",
-								 1000.0 * INSTR_TIME_GET_DOUBLE(metrics->timeSpent),
+								 1000.0 * INSTR_TIME_GET_DOUBLE(metrics->instr.instr.total),
 								 3, es);
 		ExplainPropertyUInteger("Output Volume", "kB",
 								BYTES_TO_KILOBYTES(metrics->bytesSent), es);
 		ExplainPropertyText("Format", format, es);
 		if (es->buffers)
-			show_buffer_usage(es, &metrics->bufferUsage);
+			show_buffer_usage(es, &metrics->instr.instr.bufusage, NULL);
 	}
 
 	ExplainCloseGroup("Serialization", "Serialization", true, es);
@@ -1161,6 +1182,22 @@ report_triggers(ResultRelInfo *rInfo, bool show_relname, ExplainState *es)
 			ExplainPropertyInteger("Calls", NULL, tginstr->firings, es);
 		}
 
+		/*
+		 * Show buffer/WAL usage of the trigger, across all of its firings,
+		 * including that of the statements it ran
+		 */
+		if (es->buffers || es->wal)
+		{
+			if (es->format == EXPLAIN_FORMAT_TEXT)
+				es->indent++;
+			if (es->buffers)
+				show_buffer_usage(es, &tginstr->instr.bufusage, NULL);
+			if (es->wal)
+				show_wal_usage(es, &tginstr->instr.walusage);
+			if (es->format == EXPLAIN_FORMAT_TEXT)
+				es->indent--;
+		}
+
 		if (conname)
 			pfree(conname);
 
@@ -1181,17 +1218,28 @@ elapsed_time(instr_time *starttime)
 
 /*
  * ExplainPreScanNode -
- *	  Prescan the planstate tree to identify which RTEs are referenced
+ *	  Prescan the planstate tree to collect what EXPLAIN needs to know
+ *	  before printing it
  *
- * Adds the relid of each referenced RTE to *rels_used.  The result controls
- * which RTEs are assigned aliases by select_rtable_names_for_explain.
- * This ensures that we don't confusingly assign un-suffixed aliases to RTEs
- * that never appear in the EXPLAIN output (such as inheritance parents).
+ * The results are returned in the ExplainPreScanContext passed as context:
+ *
+ * rels_used gets the relid of each RTE referenced by the plan.  This controls
+ * which RTEs are assigned aliases by select_rtable_names_for_explain, and
+ * ensures that we don't confusingly assign un-suffixed aliases to RTEs that
+ * never appear in the EXPLAIN output (such as inheritance parents).
+ *
+ * max_plan_node_id is set to the highest plan_node_id in the tree, which
+ * ExplainComputeNodeInstr uses to size its per-node array.
  */
 static bool
-ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used)
+ExplainPreScanNode(PlanState *planstate, void *context)
 {
+	ExplainPreScanContext *prescan = (ExplainPreScanContext *) context;
+	Bitmapset **rels_used = &prescan->rels_used;
 	Plan	   *plan = planstate->plan;
+
+	prescan->max_plan_node_id = Max(prescan->max_plan_node_id,
+									plan->plan_node_id);
 
 	switch (nodeTag(plan))
 	{
@@ -1247,7 +1295,7 @@ ExplainPreScanNode(PlanState *planstate, Bitmapset **rels_used)
 			break;
 	}
 
-	return planstate_tree_walker(planstate, ExplainPreScanNode, rels_used);
+	return planstate_tree_walker(planstate, ExplainPreScanNode, context);
 }
 
 /*
@@ -1841,9 +1889,10 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		InstrEndLoop(planstate->instrument);
 
 	if (es->analyze &&
-		planstate->instrument && planstate->instrument->nloops > 0)
+		planstate->instrument &&
+		ExplainGetNodeInstr(es, planstate)->combined.nloops > 0)
 	{
-		NodeInstrumentation *instr = planstate->instrument;
+		NodeInstrumentation *instr = &ExplainGetNodeInstr(es, planstate)->combined;
 		double		nloops = instr->nloops;
 		double		startup_ms = INSTR_TIME_GET_MILLISEC(instr->startup) / nloops;
 		double		total_ms = INSTR_TIME_GET_MILLISEC(instr->instr.total) / nloops;
@@ -1981,6 +2030,9 @@ ExplainNode(PlanState *planstate, List *ancestors,
 				show_instrumentation_count("Rows Removed by Filter", 1,
 										   planstate, es);
 			show_indexscan_info(planstate, es);
+
+			if (es->buffers && planstate->instrument)
+				show_buffer_usage(es, &ExplainGetNodeInstr(es, planstate)->table_bufusage, "Table");
 			break;
 		case T_IndexOnlyScan:
 			show_scan_qual(((IndexOnlyScan *) plan)->indexqual,
@@ -1995,6 +2047,9 @@ ExplainNode(PlanState *planstate, List *ancestors,
 				show_instrumentation_count("Rows Removed by Filter", 1,
 										   planstate, es);
 			show_indexscan_info(planstate, es);
+
+			if (es->buffers && planstate->instrument)
+				show_buffer_usage(es, &ExplainGetNodeInstr(es, planstate)->table_bufusage, "Table");
 			break;
 		case T_BitmapIndexScan:
 			show_scan_qual(((BitmapIndexScan *) plan)->indexqualorig,
@@ -2298,31 +2353,37 @@ ExplainNode(PlanState *planstate, List *ancestors,
 		}
 	}
 
-	/* Show buffer/WAL usage */
-	if (es->buffers && planstate->instrument)
-		show_buffer_usage(es, &planstate->instrument->instr.bufusage);
-	if (es->wal && planstate->instrument)
-		show_wal_usage(es, &planstate->instrument->instr.walusage);
-
-	/* Prepare per-worker buffer/WAL usage */
-	if (es->workers_state && (es->buffers || es->wal) && es->verbose)
+	/* Show buffer/WAL usage, leader and workers combined, including children */
+	if (planstate->instrument && (es->buffers || es->wal))
 	{
-		WorkerNodeInstrumentation *w = planstate->worker_instrument;
+		ExplainNodeInstrumentation *instr = ExplainGetNodeInstr(es, planstate);
 
-		for (int n = 0; n < w->num_workers; n++)
+		if (es->buffers)
+			show_buffer_usage(es, &instr->combined.instr.bufusage, NULL);
+		if (es->wal)
+			show_wal_usage(es, &instr->combined.instr.walusage);
+
+		/* Prepare per-worker buffer/WAL usage */
+		if (es->workers_state && es->verbose)
 		{
-			NodeInstrumentation *instrument = &w->instrument[n];
-			double		nloops = instrument->nloops;
+			WorkerNodeInstrumentation *w = planstate->worker_instrument;
 
-			if (nloops <= 0)
-				continue;
+			Assert(instr->num_workers == w->num_workers);
 
-			ExplainOpenWorker(n, es);
-			if (es->buffers)
-				show_buffer_usage(es, &instrument->instr.bufusage);
-			if (es->wal)
-				show_wal_usage(es, &instrument->instr.walusage);
-			ExplainCloseWorker(n, es);
+			for (int n = 0; n < w->num_workers; n++)
+			{
+				double		nloops = w->instrument[n].nloops;
+
+				if (nloops <= 0)
+					continue;
+
+				ExplainOpenWorker(n, es);
+				if (es->buffers)
+					show_buffer_usage(es, &instr->worker_bufusage[n], NULL);
+				if (es->wal)
+					show_wal_usage(es, &instr->worker_walusage[n]);
+				ExplainCloseWorker(n, es);
+			}
 		}
 	}
 
@@ -4024,7 +4085,7 @@ show_indexscan_info(PlanState *planstate, ExplainState *es)
 	{
 		for (int i = 0; i < SharedInfo->num_workers; ++i)
 		{
-			IndexScanInstrumentation *winstrument = &SharedInfo->winstrument[i];
+			IndexScanWorkerInstrumentation *winstrument = &SharedInfo->winstrument[i];
 
 			nsearches += winstrument->nsearches;
 			ntabletuplefetches += winstrument->ntabletuplefetches;
@@ -4286,14 +4347,17 @@ show_instrumentation_count(const char *qlabel, int which,
 	double		nfiltered;
 	double		nloops;
 
+	NodeInstrumentation *instr;
+
 	if (!es->analyze || !planstate->instrument)
 		return;
 
+	instr = &ExplainGetNodeInstr(es, planstate)->combined;
 	if (which == 2)
-		nfiltered = planstate->instrument->nfiltered2;
+		nfiltered = instr->nfiltered2;
 	else
-		nfiltered = planstate->instrument->nfiltered1;
-	nloops = planstate->instrument->nloops;
+		nfiltered = instr->nfiltered1;
+	nloops = instr->nloops;
 
 	/* In text mode, suppress zero counts; they're not interesting enough */
 	if (nfiltered > 0 || es->format != EXPLAIN_FORMAT_TEXT)
@@ -4401,7 +4465,7 @@ peek_buffer_usage(ExplainState *es, const BufferUsage *usage)
  * Show buffer usage details.  This better be sync with peek_buffer_usage.
  */
 static void
-show_buffer_usage(ExplainState *es, const BufferUsage *usage)
+show_buffer_usage(ExplainState *es, const BufferUsage *usage, const char *title)
 {
 	if (es->format == EXPLAIN_FORMAT_TEXT)
 	{
@@ -4426,6 +4490,8 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 		if (has_shared || has_local || has_temp)
 		{
 			ExplainIndentText(es);
+			if (title)
+				appendStringInfo(es->str, "%s ", title);
 			appendStringInfoString(es->str, "Buffers:");
 
 			if (has_shared)
@@ -4481,6 +4547,8 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 		if (has_shared_timing || has_local_timing || has_temp_timing)
 		{
 			ExplainIndentText(es);
+			if (title)
+				appendStringInfo(es->str, "%s ", title);
 			appendStringInfoString(es->str, "I/O Timings:");
 
 			if (has_shared_timing)
@@ -4522,6 +4590,14 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 	}
 	else
 	{
+		char	   *buffers_title = NULL;
+
+		if (title)
+		{
+			buffers_title = psprintf("%s Buffers", title);
+			ExplainOpenGroup(buffers_title, buffers_title, true, es);
+		}
+
 		ExplainPropertyInteger("Shared Hit Blocks", NULL,
 							   usage->shared_blks_hit, es);
 		ExplainPropertyInteger("Shared Read Blocks", NULL,
@@ -4542,8 +4618,20 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 							   usage->temp_blks_read, es);
 		ExplainPropertyInteger("Temp Written Blocks", NULL,
 							   usage->temp_blks_written, es);
+
+		if (buffers_title)
+			ExplainCloseGroup(buffers_title, buffers_title, true, es);
+
 		if (track_io_timing)
 		{
+			char	   *timings_title = NULL;
+
+			if (title)
+			{
+				timings_title = psprintf("%s I/O Timings", title);
+				ExplainOpenGroup(timings_title, timings_title, true, es);
+			}
+
 			ExplainPropertyFloat("Shared I/O Read Time", "ms",
 								 INSTR_TIME_GET_MILLISEC(usage->shared_blk_read_time),
 								 3, es);
@@ -4562,6 +4650,9 @@ show_buffer_usage(ExplainState *es, const BufferUsage *usage)
 			ExplainPropertyFloat("Temp I/O Write Time", "ms",
 								 INSTR_TIME_GET_MILLISEC(usage->temp_blk_write_time),
 								 3, es);
+
+			if (timings_title)
+				ExplainCloseGroup(timings_title, timings_title, true, es);
 		}
 	}
 }
@@ -5016,11 +5107,9 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 			double		insert_path;
 			double		other_path;
 
-			InstrEndLoop(outerPlanState(mtstate)->instrument);
-
 			/* count the number of source rows */
-			total = outerPlanState(mtstate)->instrument->ntuples;
-			other_path = mtstate->ps.instrument->ntuples2;
+			total = ExplainGetNodeInstr(es, outerPlanState(mtstate))->combined.ntuples;
+			other_path = ExplainGetNodeInstr(es, &mtstate->ps)->combined.ntuples2;
 			insert_path = total - other_path;
 
 			ExplainPropertyFloat("Tuples Inserted", NULL,
@@ -5040,10 +5129,8 @@ show_modifytable_info(ModifyTableState *mtstate, List *ancestors,
 			double		delete_path;
 			double		skipped_path;
 
-			InstrEndLoop(outerPlanState(mtstate)->instrument);
-
 			/* count the number of source rows */
-			total = outerPlanState(mtstate)->instrument->ntuples;
+			total = ExplainGetNodeInstr(es, outerPlanState(mtstate))->combined.ntuples;
 			insert_path = mtstate->mt_merge_inserted;
 			update_path = mtstate->mt_merge_updated;
 			delete_path = mtstate->mt_merge_deleted;
@@ -5281,6 +5368,189 @@ ExplainCustomChildren(CustomScanState *css, List *ancestors, ExplainState *es)
 
 	foreach(cell, css->custom_ps)
 		ExplainNode((PlanState *) lfirst(cell), ancestors, label, NULL, es);
+}
+
+/* Walker context for ExplainComputeNodeInstr */
+typedef struct ExplainNodeInstrContext
+{
+	ExplainState *es;
+	ExplainNodeInstrumentation *parent;
+} ExplainNodeInstrContext;
+
+/*
+ * Compute the combined instrumentation EXPLAIN shows for every plan node,
+ * with buffer/WAL usage inclusive of children.
+ */
+static void
+ExplainComputeNodeInstr(ExplainState *es, PlanState *planstate,
+						ExplainPreScanContext *prescan)
+{
+	ExplainNodeInstrContext ctx;
+
+	Assert(prescan->max_plan_node_id >= 0);
+
+	es->node_instr_size = prescan->max_plan_node_id + 1;
+	es->node_instr = palloc0_array(ExplainNodeInstrumentation, es->node_instr_size);
+
+	ctx.es = es;
+	ctx.parent = NULL;
+	(void) ExplainComputeNodeInstr_walker(planstate, &ctx);
+}
+
+static bool
+ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
+{
+	ExplainNodeInstrContext *ctx = (ExplainNodeInstrContext *) context;
+	ExplainNodeInstrContext childctx;
+	ExplainNodeInstrumentation *instr;
+	ExplainNodeInstrumentation *parent = ctx->parent;
+	Instrumentation *table_instr = NULL;
+	SharedIndexScanInstrumentation *table_shared = NULL;
+
+	if (planstate == NULL)
+		return false;
+
+	instr = &ctx->es->node_instr[planstate->plan->plan_node_id];
+
+	/*
+	 * Several SubPlan expressions can reference the same physical subplan,
+	 * and thus share one PlanState.  Count it towards the first parent that
+	 * reaches it, to match ExplainSubPlans.
+	 */
+	if (instr->valid)
+		return false;
+	instr->valid = true;
+
+	/*
+	 * Start from the leader's own stats.  The per-worker copies have had
+	 * their loops ended by the worker before being reported.
+	 */
+	Assert(planstate->instrument != NULL);
+	InstrEndLoop(planstate->instrument);
+	instr->combined = *planstate->instrument;
+
+	/* IndexScan/IndexOnlyScan track table access in a separate entry */
+	if (IsA(planstate, IndexScanState))
+	{
+		IndexScanState *iss = castNode(IndexScanState, planstate);
+
+		table_instr = iss->iss_Instrument->table_instr;
+		table_shared = iss->iss_SharedInfo;
+	}
+	else if (IsA(planstate, IndexOnlyScanState))
+	{
+		IndexOnlyScanState *ioss = castNode(IndexOnlyScanState, planstate);
+
+		table_instr = ioss->ioss_Instrument->table_instr;
+		table_shared = ioss->ioss_SharedInfo;
+	}
+
+	/* The table access is part of the node's usage, and shown on its own */
+	if (table_instr)
+	{
+		instr->table_bufusage = table_instr->bufusage;
+		BufferUsageAdd(&instr->combined.instr.bufusage, &table_instr->bufusage);
+		WalUsageAdd(&instr->combined.instr.walusage, &table_instr->walusage);
+	}
+
+	/* Add the parallel workers' own stats for this node */
+	if (planstate->worker_instrument)
+	{
+		WorkerNodeInstrumentation *w = planstate->worker_instrument;
+
+		instr->num_workers = w->num_workers;
+		instr->worker_bufusage = palloc_array(BufferUsage, w->num_workers);
+		instr->worker_walusage = palloc_array(WalUsage, w->num_workers);
+
+		for (int n = 0; n < w->num_workers; n++)
+		{
+			InstrAggNode(&instr->combined, &w->instrument[n]);
+
+			instr->worker_bufusage[n] = w->instrument[n].instr.bufusage;
+			instr->worker_walusage[n] = w->instrument[n].instr.walusage;
+		}
+
+		if (table_shared)
+		{
+			int			nworkers = Min(w->num_workers, table_shared->num_workers);
+
+			for (int n = 0; n < nworkers; n++)
+			{
+				IndexScanWorkerInstrumentation *winstr = &table_shared->winstrument[n];
+
+				BufferUsageAdd(&instr->table_bufusage, &winstr->table_bufusage);
+				BufferUsageAdd(&instr->combined.instr.bufusage, &winstr->table_bufusage);
+				WalUsageAdd(&instr->combined.instr.walusage, &winstr->table_walusage);
+				BufferUsageAdd(&instr->worker_bufusage[n], &winstr->table_bufusage);
+				WalUsageAdd(&instr->worker_walusage[n], &winstr->table_walusage);
+			}
+		}
+	}
+
+	/* Children first, so this node's entry is complete before we add it up */
+	childctx.es = ctx->es;
+	childctx.parent = instr;
+	(void) planstate_tree_walker(planstate, ExplainComputeNodeInstr_walker,
+								 &childctx);
+
+	/* Top level node, we're done */
+	if (!parent)
+		return false;
+
+	/*
+	 * The executor leaves per-node buffer/WAL counters exclusive (see
+	 * README.instrument), so add this node's subtree total to its parent.
+	 *
+	 * A subplan is treated like any other child, and is thus included in the
+	 * node it is printed under and the nodes above it, prioritizing display
+	 * consistency over representing where activity happened.  Note this means
+	 * that a node reading from the subplan, such as a CTE Scan, does not
+	 * include the subplan's buffer/WAL usage, even though it does include its
+	 * time.
+	 */
+	BufferUsageAdd(&parent->combined.instr.bufusage,
+				   &instr->combined.instr.bufusage);
+	WalUsageAdd(&parent->combined.instr.walusage,
+				&instr->combined.instr.walusage);
+
+	/*
+	 * Likewise for the per-worker details, which the workers report as
+	 * exclusive numbers, and which thus need to be summed over the subtree.
+	 * Below a Gather every node has them, for the same set of workers, while
+	 * the Gather itself and the nodes above it have none.
+	 */
+	if (parent->num_workers > 0)
+	{
+		Assert(instr->num_workers == parent->num_workers);
+
+		for (int n = 0; n < parent->num_workers; n++)
+		{
+			BufferUsageAdd(&parent->worker_bufusage[n],
+						   &instr->worker_bufusage[n]);
+			WalUsageAdd(&parent->worker_walusage[n],
+						&instr->worker_walusage[n]);
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Look up the instrumentation computed for a plan node.
+ */
+static ExplainNodeInstrumentation *
+ExplainGetNodeInstr(ExplainState *es, PlanState *planstate)
+{
+	int			plan_node_id = planstate->plan->plan_node_id;
+	ExplainNodeInstrumentation *instr;
+
+	Assert(plan_node_id >= 0 && plan_node_id < es->node_instr_size);
+	instr = &es->node_instr[plan_node_id];
+
+	/* ExplainComputeNodeInstr must have visited every node we print */
+	Assert(instr->valid);
+
+	return instr;
 }
 
 /*
