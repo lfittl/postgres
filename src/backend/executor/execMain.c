@@ -254,21 +254,17 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
-	 * Set up the query-level instrumentation entry, if anybody asked for
-	 * instrumentation.  With per-node instrumentation (EXPLAIN ANALYZE) it is
-	 * the parent of the plan nodes' entries, and takes care of the
-	 * instrumentation stack on abort.  Extensions request timing, buffer or
-	 * WAL usage of the query as a whole via query_instr_options and read
-	 * query_instr afterwards; ensure none has allocated it itself.
+	 * Set up query-level instrumentation if extensions have requested it via
+	 * query_instr_options. Ensure an extension has not allocated query_instr
+	 * itself.
 	 *
-	 * For now, only per-node instrumentation makes use of the instrumentation
-	 * stack: what was requested through query_instr_options is still measured
-	 * by diffing the global counters.
+	 * Alternatively, also set it up when running EXPLAIN (ANALYZE), as we
+	 * utilize query_instr as the parent for node instrumentation.
 	 */
 	Assert(queryDesc->query_instr == NULL);
-	if (queryDesc->instrument_options || queryDesc->query_instr_options)
+	if (queryDesc->query_instr_options || queryDesc->instrument_options)
 	{
-		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options,
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options |
 												 queryDesc->query_instr_options);
 		queryDesc->query_instr = estate->es_query_instr;
 

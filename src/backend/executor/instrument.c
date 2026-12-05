@@ -462,16 +462,11 @@ InstrQueryRelease(QueryInstrumentation *qinstr)
 /*
  * Allocate a query entry, to be released with InstrQueryFree.
  *
- * 'instrument_options' is what its child entries are going to track, which
- * determines whether the entry goes on the instrumentation stack, and
- * 'total_options' is what is wanted for the statement as a whole (see
- * InstrTotalUsage).  Both can ask for timing.
- *
  * The entry is handed to the current ResourceOwner right away, which releases
  * it on abort.  See "Memory" in README.instrument.
  */
 QueryInstrumentation *
-InstrQueryAlloc(int instrument_options, int total_options)
+InstrQueryAlloc(int instrument_options)
 {
 	QueryInstrumentation *instr;
 
@@ -480,21 +475,32 @@ InstrQueryAlloc(int instrument_options, int total_options)
 	/* Make sure we can't fail between allocating and registering the entry */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
 
-	instr = MemoryContextAllocZero(TopMemoryContext, sizeof(QueryInstrumentation));
-	instr->instrument_options = instrument_options;
-
-	/*
-	 * The buffer/WAL flags of a query entry stand for the statement's totals,
-	 * which are measured by diffing for now, see InstrQueryStart.
-	 */
-	InstrInitOptions(&instr->instr, total_options);
-	instr->instr.need_timer |= (instrument_options & INSTRUMENT_TIMER) != 0;
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
+	instr = MemoryContextAlloc(TopMemoryContext, sizeof(QueryInstrumentation));
+	InstrQueryInit(instr, instrument_options);
 
 	instr->owner = CurrentResourceOwner;
 	ResourceOwnerRememberInstrumentation(instr->owner, instr);
 
 	return instr;
+}
+
+/*
+ * Initialize a query entry in caller-provided memory, for measuring a utility
+ * statement, which may end the transaction while running and with it any
+ * resource owner.
+ *
+ * Such an entry is never handed to a resource owner and cannot have child
+ * entries.  The caller must ensure InstrQueryStopFinalize runs even on error,
+ * e.g. from a PG_FINALLY block.
+ */
+void
+InstrQueryInit(QueryInstrumentation *qinstr, int instrument_options)
+{
+	memset(qinstr, 0, sizeof(QueryInstrumentation));
+	qinstr->instrument_options = instrument_options;
+
+	InstrInitOptions(&qinstr->instr, instrument_options);
+	qinstr->instr.need_stack = InstrNeedStack(instrument_options);
 }
 
 /*
@@ -504,6 +510,9 @@ InstrQueryAlloc(int instrument_options, int total_options)
 void
 InstrQueryFree(QueryInstrumentation *qinstr)
 {
+	/* Entries in caller-provided memory are not released this way */
+	Assert(qinstr->owner != NULL);
+
 	/* Make sure nothing is lost if the caller did not finalize the entry */
 	InstrQueryFinish(qinstr, true);
 
@@ -518,14 +527,23 @@ InstrQueryFree(QueryInstrumentation *qinstr)
 static MemoryContext
 InstrQueryGetContext(QueryInstrumentation *qinstr)
 {
-	/*
-	 * The entry is registered with a resource owner already, so the context
-	 * can go below TopMemoryContext right away.
-	 */
 	if (qinstr->instr_cxt == NULL)
+	{
+		/*
+		 * Entries in caller-provided memory, which no resource owner is
+		 * responsible for, cannot have children.
+		 */
+		if (qinstr->owner == NULL)
+			elog(ERROR, "query instrumentation entry cannot have child entries");
+
+		/*
+		 * The entry is registered with a resource owner already, so the
+		 * context can go below TopMemoryContext right away.
+		 */
 		qinstr->instr_cxt = AllocSetContextCreate(TopMemoryContext,
 												  "Instrumentation",
 												  ALLOCSET_SMALL_SIZES);
+	}
 
 	return qinstr->instr_cxt;
 }
@@ -536,18 +554,7 @@ InstrQueryStart(QueryInstrumentation *qinstr)
 	/* The children have been added to the totals, so it cannot run again */
 	Assert(!qinstr->finalized);
 
-	InstrStartCommon(&qinstr->instr);
-
-	/*
-	 * For now, the statement's totals are measured by taking snapshots of the
-	 * global counters, like a plain Instrumentation does, also for an entry
-	 * that is on the stack.
-	 */
-	if (qinstr->instr.need_bufusage)
-		qinstr->instr.bufusage_start = pgBufferUsage;
-	if (qinstr->instr.need_walusage)
-		qinstr->instr.walusage_start = pgWalUsage;
-	qinstr->diff_started = true;
+	InstrStart(&qinstr->instr);
 
 	/*
 	 * If the entry went on the stack, it is now the innermost query entry
@@ -577,18 +584,6 @@ InstrQueryStopInternal(QueryInstrumentation *qinstr)
 		Assert(instr_stack.current_query == qinstr);
 		qinstr->on_stack = false;
 		instr_stack.current_query = qinstr->parent_query;
-	}
-
-	/* Add what happened since InstrQueryStart to the statement's totals */
-	if (qinstr->diff_started)
-	{
-		if (qinstr->instr.need_bufusage)
-			BufferUsageAccumDiff(&qinstr->total_bufusage,
-								 &pgBufferUsage, &qinstr->instr.bufusage_start);
-		if (qinstr->instr.need_walusage)
-			WalUsageAccumDiff(&qinstr->total_walusage,
-							  &pgWalUsage, &qinstr->instr.walusage_start);
-		qinstr->diff_started = false;
 	}
 }
 
@@ -638,18 +633,17 @@ InstrQueryFinish(QueryInstrumentation *qinstr, bool allow_stopped)
 }
 
 /*
- * Total buffer/WAL usage of a statement, as requested when its entry was
- * allocated.  This is only complete once the statement's entry has been
- * finalized.
+ * Total buffer/WAL usage of a statement.  This is only complete once the
+ * statement's entry has been finalized.
  */
 void
 InstrTotalUsage(const QueryInstrumentation *qinstr, BufferUsage *bufusage,
 				WalUsage *walusage)
 {
 	if (bufusage)
-		*bufusage = qinstr->total_bufusage;
+		*bufusage = qinstr->instr.bufusage;
 	if (walusage)
-		*walusage = qinstr->total_walusage;
+		*walusage = qinstr->instr.walusage;
 }
 
 /*

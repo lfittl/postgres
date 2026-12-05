@@ -120,19 +120,25 @@ typedef struct Instrumentation
 /*
  * Query-related instrumentation tracking.
  *
+ * A QueryInstrumentation is the entry for a statement, whether a query or a
+ * utility command, or for a comparable unit of work such as a parallel
+ * worker's run or VACUUM of one relation.  It is referred to as a query entry
+ * throughout, as opposed to its child entries (e.g. plan nodes) and plain
+ * entries.
+ *
  * Usage:
  * - Allocate with InstrQueryAlloc, and release with InstrQueryFree
  * - Call InstrQueryStart before the activity you want to measure
- * - Call InstrQueryStop / InstrQueryStopFinalize afterwards; finalizing
- *   passes the total, including the child entries, on to the enclosing entry
- * - Read the statement's totals with InstrTotalUsage once the entry is
- *   finalized
+ * - Call InstrQueryStop / InstrQueryStopFinalize afterwards
+ * - Read the totals with InstrTotalUsage once the entry is finalized
  *
  * InstrQueryStart/InstrQueryStop may be called multiple times, e.g. once for
  * each fetch from a cursor.  The last stop call must be to
  * InstrQueryStopFinalize.
  *
  * Aborts are handled through the resource owner the entry is registered with.
+ * Utility statements are measured with an entry in caller-provided memory
+ * instead, see InstrQueryInit.
  *
  * See README.instrument for how totals, aborts, memory and parallel workers
  * are handled.
@@ -144,17 +150,6 @@ typedef struct QueryInstrumentation
 
 	/* Original instrument_options flags used to create this instrumentation */
 	int			instrument_options;
-
-	/*
-	 * The statement's totals, as read with InstrTotalUsage().  For now, these
-	 * are still measured by diffing the global counters while the entry runs,
-	 * using the snapshots in instr, whether or not it is on the stack.
-	 * diff_started says that a snapshot was taken which has not been
-	 * accounted for yet.
-	 */
-	BufferUsage total_bufusage;
-	WalUsage	total_walusage;
-	bool		diff_started;
 
 	/*
 	 * For an entry that passes on its usage after each run (see
@@ -340,9 +335,10 @@ extern void InstrStart(Instrumentation *instr);
 extern void InstrStop(Instrumentation *instr);
 extern void InstrAccumStack(Instrumentation *dst, Instrumentation *add);
 
-extern QueryInstrumentation *InstrQueryAlloc(int instrument_options,
-											 int total_options);
+extern QueryInstrumentation *InstrQueryAlloc(int instrument_options);
 extern void InstrQueryFree(QueryInstrumentation *qinstr);
+extern void InstrQueryInit(QueryInstrumentation *qinstr,
+						   int instrument_options);
 extern void InstrQueryStart(QueryInstrumentation *instr);
 extern void InstrQueryStop(QueryInstrumentation *instr);
 extern void InstrQueryStopFinalize(QueryInstrumentation *instr);
