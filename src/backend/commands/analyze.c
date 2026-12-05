@@ -780,8 +780,7 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 			int64		total_blks_read;
 			int64		total_blks_dirtied;
 
-			walusage = instr->instr.walusage;
-			bufferusage = instr->instr.bufusage;
+			InstrTotalUsage(instr, &bufferusage, &walusage);
 
 			total_blks_hit = bufferusage.shared_blks_hit +
 				bufferusage.local_blks_hit;

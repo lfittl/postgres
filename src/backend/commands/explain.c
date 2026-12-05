@@ -5406,6 +5406,21 @@ ExplainComputeNodeInstr_walker(PlanState *planstate, void *context)
 		}
 	}
 
+	/*
+	 * Worker activity attributed to this node: what the workers launched by
+	 * statements the node ran (e.g. through a function) did.  The node entry
+	 * keeps this apart from its own counters, which only ever describe the
+	 * leader's activity.  (A Gather's own workers show on the nodes they ran,
+	 * through the per-worker copies added above.)
+	 */
+	if (planstate->instrument->instr.nested_worker_usage != NULL)
+	{
+		BufferUsageAdd(&instr->combined.instr.bufusage,
+					   &planstate->instrument->instr.nested_worker_usage->bufusage);
+		WalUsageAdd(&instr->combined.instr.walusage,
+					&planstate->instrument->instr.nested_worker_usage->walusage);
+	}
+
 	/* Children first, so this node's entry is complete before we add it up */
 	childctx.es = ctx->es;
 	childctx.parent = instr;
