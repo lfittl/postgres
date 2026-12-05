@@ -65,6 +65,13 @@ typedef struct FullTransactionId FullTransactionId;
  * WITH_NO_DATA indicates that we are performing REFRESH MATERIALIZED VIEW
  * ... WITH NO DATA.  Currently, the only effect is to suppress errors about
  * scanning unpopulated materialized views.
+ *
+ * INSTR_EACH_RUN tells ExecutorStart to have the query's instrumentation
+ * passed on to what ran it after each ExecutorRun call, rather than once when
+ * the query is finished (see InstrQueryPassOnEachRun).  A caller must set
+ * this if the query can be run in several steps on behalf of different
+ * statements or plan nodes, or be shut down only after what ran it has ended,
+ * as is the case for a cursor.
  */
 #define EXEC_FLAG_EXPLAIN_ONLY		0x0001	/* EXPLAIN, no ANALYZE */
 #define EXEC_FLAG_EXPLAIN_GENERIC	0x0002	/* EXPLAIN (GENERIC_PLAN) */
@@ -73,6 +80,7 @@ typedef struct FullTransactionId FullTransactionId;
 #define EXEC_FLAG_MARK				0x0010	/* need mark/restore */
 #define EXEC_FLAG_SKIP_TRIGGERS		0x0020	/* skip AfterTrigger setup */
 #define EXEC_FLAG_WITH_NO_DATA		0x0040	/* REFRESH ... WITH NO DATA */
+#define EXEC_FLAG_INSTR_EACH_RUN	0x0080	/* pass on instrumentation per run */
 
 
 /* Hook for plugins to get control in ExecutorStart() */
@@ -256,7 +264,8 @@ extern void InitResultRelInfo(ResultRelInfo *resultRelInfo,
 							  Relation resultRelationDesc,
 							  Index resultRelationIndex,
 							  ResultRelInfo *partition_root_rri,
-							  int instrument_options);
+							  int instrument_options,
+							  QueryInstrumentation *qinstr);
 extern ResultRelInfo *ExecGetTriggerResultRel(EState *estate, Oid relid,
 											  ResultRelInfo *rootRelInfo);
 extern List *ExecGetAncestorResultRels(EState *estate, ResultRelInfo *resultRelInfo);
@@ -306,11 +315,11 @@ extern void ExecShutdownNode(PlanState *node);
 extern void ExecSetTupleBound(int64 tuples_needed, PlanState *child_node);
 
 /*
- * ExecProcNodeInstr() is implemented in instrument.c, as that allows for
- * inlining of the instrumentation functions, but thematically it ought to be
- * in execProcnode.c.
+ * InstrNodeSetupExecProcNode() is implemented in instrument.c, as that allows
+ * for inlining of the instrumentation functions, but thematically it ought to
+ * be in execProcnode.c.
  */
-extern TupleTableSlot *ExecProcNodeInstr(PlanState *node);
+extern ExecProcNodeMtd InstrNodeSetupExecProcNode(NodeInstrumentation *instr);
 
 
 /* ----------------------------------------------------------------
