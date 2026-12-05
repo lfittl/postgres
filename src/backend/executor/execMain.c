@@ -251,13 +251,29 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
-	 * Set up query-level instrumentation if extensions have requested it via
-	 * query_instr_options. Ensure an extension has not allocated query_instr
-	 * itself.
+	 * Set up the query's instrumentation entry, if anybody asked for
+	 * instrumentation.
+	 *
+	 * With per-node instrumentation (EXPLAIN ANALYZE), it owns the plan
+	 * nodes' entries, which do not live in the per-query memory, see
+	 * InstrQueryAlloc.  Otherwise it only measures the query as a whole, and
+	 * can live in the per-query memory like everything else.
+	 *
+	 * Extensions request timing, buffer or WAL usage of the query as a whole
+	 * via query_instr_options, and read query_instr afterwards, which is only
+	 * set if they did; ensure none has allocated it itself.
 	 */
 	Assert(queryDesc->query_instr == NULL);
+	if (queryDesc->instrument_options)
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options,
+												 queryDesc->query_instr_options);
+	else if (queryDesc->query_instr_options)
+	{
+		estate->es_query_instr = palloc_object(QueryInstrumentation);
+		InstrQueryInit(estate->es_query_instr, queryDesc->query_instr_options);
+	}
 	if (queryDesc->query_instr_options)
-		queryDesc->query_instr = InstrAlloc(queryDesc->query_instr_options);
+		queryDesc->query_instr = estate->es_query_instr;
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -341,8 +357,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
 	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStart(estate->es_query_instr);
 
 	/*
 	 * extract information from the query descriptor and the query feature.
@@ -393,8 +409,8 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	if (sendTuples)
 		dest->rShutdown(dest);
 
-	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStop(estate->es_query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -443,8 +459,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	oldcontext = MemoryContextSwitchTo(estate->es_query_cxt);
 
 	/* Allow instrumentation of Executor overall runtime */
-	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStart(estate->es_query_instr);
 
 	/* Run ModifyTable nodes to completion */
 	ExecPostprocessPlan(estate);
@@ -453,8 +469,8 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	if (!(estate->es_top_eflags & EXEC_FLAG_SKIP_TRIGGERS))
 		AfterTriggerEndQuery(estate);
 
-	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+	if (estate->es_query_instr)
+		InstrQueryStop(estate->es_query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -486,6 +502,7 @@ void
 standard_ExecutorEnd(QueryDesc *queryDesc)
 {
 	EState	   *estate;
+	QueryInstrumentation *query_instr;
 	MemoryContext oldcontext;
 
 	/* sanity checks */
@@ -494,6 +511,9 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	estate = queryDesc->estate;
 
 	Assert(estate != NULL);
+
+	/* an entry that owns plan node entries needs to be released below */
+	query_instr = queryDesc->instrument_options ? estate->es_query_instr : NULL;
 
 	if (estate->es_parallel_workers_to_launch > 0)
 		pgstat_update_parallel_workers_stats((PgStat_Counter) estate->es_parallel_workers_to_launch,
@@ -528,6 +548,14 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 	 * everything the executor has allocated.
 	 */
 	FreeExecutorState(estate);
+
+	/*
+	 * Release the query entry and the instrumentation of plan nodes, which do
+	 * not live in the per-query memory.  Whoever wanted to look at them had
+	 * to do so before calling us.
+	 */
+	if (query_instr)
+		InstrQueryFree(query_instr);
 
 	/* Reset queryDesc fields that no longer point to anything */
 	queryDesc->tupDesc = NULL;
@@ -3095,9 +3123,9 @@ EvalPlanQualStart(EPQState *epqstate, Plan *planTree)
 	rcestate->es_queryEnv = parentestate->es_queryEnv;
 
 	/*
-	 * es_instrument must NOT be copied. EPQ is intended to be called from
-	 * within other plan nodes, and we already track things on those plan
-	 * nodes themselves, if needed.
+	 * es_instrument and es_query_instr must NOT be copied. EPQ is intended to
+	 * be called from within other plan nodes, and we already track things on
+	 * those plan nodes themselves, if needed.
 	 */
 
 	/*
