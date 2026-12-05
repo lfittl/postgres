@@ -354,6 +354,9 @@ extern void InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
 extern void InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage,
 									bool shown_per_node);
 
+extern Instrumentation *InstrAllocChild(QueryInstrumentation *qinstr,
+										int instrument_options);
+
 extern NodeInstrumentation *InstrAllocNode(QueryInstrumentation *qinstr,
 										   int instrument_options,
 										   bool async_mode);

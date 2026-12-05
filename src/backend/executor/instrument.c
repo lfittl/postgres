@@ -598,6 +598,27 @@ InstrQueryGetContext(QueryInstrumentation *qinstr)
 	return qinstr->instr_cxt;
 }
 
+/*
+ * Allocate a child entry of a query entry, for measuring the buffer/WAL usage
+ * of a part of a plan node separately from the rest of it, e.g. the table
+ * accesses of an index scan.  The caller pushes it around the activity to
+ * measure (InstrPushStack/InstrPopStack), which must be while the plan node
+ * runs, and thereby within an instrumentation run (see InstrRunStart).
+ */
+Instrumentation *
+InstrAllocChild(QueryInstrumentation *qinstr, int instrument_options)
+{
+	Instrumentation *instr;
+
+	Assert(InstrNeedStack(instrument_options));
+
+	instr = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+								   sizeof(Instrumentation));
+	InstrInitOptions(instr, instrument_options);
+
+	return instr;
+}
+
 /* Allocate new node instrumentation structure, as a child entry of 'qinstr' */
 NodeInstrumentation *
 InstrAllocNode(QueryInstrumentation *qinstr, int instrument_options,
