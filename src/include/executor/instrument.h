@@ -106,12 +106,21 @@ typedef struct Instrumentation
 	bool		need_walusage;	/* true if we need WAL usage data, likewise */
 	bool		need_stack;		/* true if we need WAL/buffer usage data, by
 								 * the entry going on the stack while running */
+	bool		nested_workers; /* true if nested_worker_usage is wanted, see
+								 * below */
 	/* Internal state keeping: */
 	instr_time	starttime;		/* start time of last InstrStart */
 	/* Accumulated statistics: */
 	instr_time	total;			/* total runtime */
 	BufferUsage bufusage;		/* total buffer usage */
 	WalUsage	walusage;		/* total WAL usage */
+
+	/*
+	 * Display only: what the parallel workers launched by statements this
+	 * entry ran did, see InstrAddNestedWorkerUsage.  Only used if
+	 * nested_workers is set, and only allocated once there is such usage.
+	 */
+	InstrUsage *nested_worker_usage;
 
 	/*
 	 * Global counters at the last InstrStart, when measuring by diffing them.
@@ -126,13 +135,19 @@ typedef struct Instrumentation
 /*
  * Query-related instrumentation tracking.
  *
- * A QueryInstrumentation is the executor's entry for a statement.  It
- * measures the statement as a whole like any Instrumentation, by diffing the
- * global pgBufferUsage/pgWalUsage counters between InstrQueryStart and
- * InstrQueryStop, and consumers read the totals from its 'instr'.
+ * A QueryInstrumentation is the entry for a statement, whether a query or a
+ * utility command, or for a comparable unit of work such as planning or
+ * VACUUM of one relation.  It measures the statement as a whole like any
+ * Instrumentation, by diffing the global pgBufferUsage/pgWalUsage counters
+ * between InstrQueryStart and InstrQueryStop.  Unlike a plain
+ * Instrumentation, it also measures what parallel workers did on the
+ * statement's behalf, from the counters of what this process imported from
+ * workers.  Consumers read the buffer/WAL usage from it with InstrQueryUsage,
+ * which has them say whether they want the worker part included.
  *
- * For a statement that is instrumented per plan node, it also owns the
- * instrumentation entries of its plan nodes: they are its child entries.
+ * The one the executor sets up for a statement that is instrumented per plan
+ * node also owns the instrumentation entries of its plan nodes: they are its
+ * child entries.
  *
  * Child entries can be current on the instrumentation stack at the time an
  * error abandons the statement, and stay so until the abort of the
@@ -148,7 +163,7 @@ typedef struct Instrumentation
  *   InstrQueryFree
  * - Call InstrQueryStart before the activity you want to measure
  * - Call InstrQueryStop afterwards
- * - Read the totals from 'instr'
+ * - Read the buffer/WAL usage with InstrQueryUsage
  *
  * InstrQueryStart/InstrQueryStop may be called multiple times, e.g. once for
  * each fetch from a cursor.
@@ -161,9 +176,21 @@ typedef struct QueryInstrumentation
 {
 	/*
 	 * Time, and buffer/WAL usage of the statement as a whole, measured like
-	 * with any Instrumentation
+	 * with any Instrumentation.  That is what this process did; read the
+	 * buffer/WAL usage with InstrQueryUsage, which can add the worker part.
 	 */
 	Instrumentation instr;
+
+	/*
+	 * Usage imported from parallel workers while the statement ran, which is
+	 * kept apart from the process' own activity, see InstrAccumParallelQuery.
+	 * worker_start is only set up once the process has imported anything, as
+	 * recognized by worker_imports_start.
+	 */
+	InstrUsage	worker_usage;
+	InstrUsage	worker_start;
+	uint64		worker_imports_start;
+	bool		has_worker_usage;	/* anything in worker_usage? */
 
 	bool		need_stack;		/* true if child entries go on the stack */
 
@@ -223,7 +250,10 @@ typedef struct NodeInstrumentation
 
 /*
  * Care must be taken with any pointers contained within this struct, as this
- * gets copied across processes during parallel query execution.
+ * gets copied across processes during parallel query execution.  The entries
+ * are only ever filled through InstrAggNode, which copies the counters but
+ * not the nested_worker_usage pointer, so that stays NULL in every copy
+ * and must never be dereferenced on one.
  */
 typedef struct WorkerNodeInstrumentation
 {
@@ -258,10 +288,11 @@ typedef struct InstrStackState
 
 /*
  * Running totals of the current backend's buffer/WAL usage, which are never
- * reset.  Statements and other sections of code are measured by diffing them.
+ * reset.  Statements and other sections of code are measured by diffing them,
+ * see Instrumentation and QueryInstrumentation.
  *
- * In a parallel leader these include the usage its workers reported back, so
- * that a statement's total covers what was done on its behalf.
+ * These only ever describe the activity of this process, which is what the
+ * cumulative statistics system reports for it.
  */
 extern PGDLLIMPORT BufferUsage pgBufferUsage;
 extern PGDLLIMPORT WalUsage pgWalUsage;
@@ -329,6 +360,9 @@ extern void InstrQueryInit(QueryInstrumentation *qinstr,
 						   int total_options);
 extern void InstrQueryStart(QueryInstrumentation *qinstr);
 extern void InstrQueryStop(QueryInstrumentation *qinstr);
+extern void InstrQueryUsage(const QueryInstrumentation *qinstr,
+							BufferUsage *bufusage, WalUsage *walusage,
+							bool include_workers);
 
 extern NodeInstrumentation *InstrAllocNode(QueryInstrumentation *qinstr,
 										   int instrument_options,
