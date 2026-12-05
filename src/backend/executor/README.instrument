@@ -24,9 +24,10 @@ Statement Totals
 ----------------
 
 pgBufferUsage and pgWalUsage are running totals for the backend that are
-never reset.  To measure a section of code, take a copy before it and
-subtract that from the counters afterwards, which is what InstrStart and
-InstrStop do for an Instrumentation without need_stack.
+never reset.  To measure a statement, or any other section of code, as a
+whole, a copy is taken before it and subtracted from the counters afterwards.
+That is what a QueryInstrumentation does in InstrQueryStart and
+InstrQueryStop.  Consumers read the result with InstrTotalUsage().
 
 Such a measurement includes everything that happened in between, whoever
 caused it, so nested statements are included in the statement that ran them

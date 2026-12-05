@@ -88,27 +88,17 @@ InstrStackGrow(void)
 }
 
 /* General purpose instrumentation handling */
-Instrumentation *
-InstrAlloc(int instrument_options)
+static inline bool
+InstrNeedStack(int instrument_options)
 {
-	Instrumentation *instr = palloc0_object(Instrumentation);
-
-	InstrInitOptions(instr, instrument_options);
-	return instr;
+	return (instrument_options & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
 }
 
 void
 InstrInitOptions(Instrumentation *instr, int instrument_options)
 {
-	instr->need_bufusage = (instrument_options & INSTRUMENT_BUFFERS) != 0;
-	instr->need_walusage = (instrument_options & INSTRUMENT_WAL) != 0;
+	instr->need_stack = InstrNeedStack(instrument_options);
 	instr->need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
-}
-
-static inline bool
-InstrNeedStack(int instrument_options)
-{
-	return (instrument_options & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
 }
 
 static inline void
@@ -134,16 +124,7 @@ InstrStopTimer(Instrumentation *instr, instr_time *accum_time)
 	INSTR_TIME_SET_ZERO(instr->starttime);
 }
 
-/*
- * Common part of InstrStart and InstrStartNode: start the timer, and enter
- * the entry onto the instrumentation stack.
- *
- * The snapshot-based diffing (see struct comment in instrument.h) lives only
- * in InstrStart and InstrStop: node instrumentation never measures that way,
- * so keeping the checks out of here keeps them out of InstrStartNode and
- * InstrStopNode.  (The specialized ExecProcNode wrappers below don't use
- * either.)
- */
+/* Start the timer, and enter the entry onto the instrumentation stack */
 static inline void
 InstrStartCommon(Instrumentation *instr)
 {
@@ -154,26 +135,15 @@ InstrStartCommon(Instrumentation *instr)
 		InstrPushStack(instr);
 }
 
-inline void
+void
 InstrStart(Instrumentation *instr)
 {
 	InstrStartCommon(instr);
-
-	if (!instr->need_stack)
-	{
-		/* save buffer usage totals at start, if needed */
-		if (instr->need_bufusage)
-			instr->bufusage_start = pgBufferUsage;
-
-		if (instr->need_walusage)
-			instr->walusage_start = pgWalUsage;
-	}
 }
 
 /*
  * Helper for InstrStop() and InstrStopNode(), to avoid code duplication
- * despite slightly different needs about how time is accumulated.  Like
- * InstrStartCommon, this omits the snapshot-based diffing.
+ * despite slightly different needs about how time is accumulated.
  */
 static inline void
 InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
@@ -190,18 +160,69 @@ void
 InstrStop(Instrumentation *instr)
 {
 	InstrStopCommon(instr, &instr->total);
+}
 
-	if (!instr->need_stack)
-	{
-		/* Add delta of buffer usage since InstrStart to the totals */
-		if (instr->need_bufusage)
-			BufferUsageAccumDiff(&instr->bufusage,
-								 &pgBufferUsage, &instr->bufusage_start);
+/*
+ * Query instrumentation handling
+ *
+ * See QueryInstrumentation, and "Statement Totals" in README.instrument.
+ */
 
-		if (instr->need_walusage)
-			WalUsageAccumDiff(&instr->walusage,
-							  &pgWalUsage, &instr->walusage_start);
-	}
+/*
+ * Initialize a query entry in caller-provided memory.  Such an entry cannot
+ * have child entries, see InstrQueryAlloc for that.
+ */
+void
+InstrQueryInit(QueryInstrumentation *qinstr, int instrument_options)
+{
+	memset(qinstr, 0, sizeof(QueryInstrumentation));
+	qinstr->instrument_options = instrument_options;
+	qinstr->instr.need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
+	qinstr->need_bufusage = (instrument_options & INSTRUMENT_BUFFERS) != 0;
+	qinstr->need_walusage = (instrument_options & INSTRUMENT_WAL) != 0;
+}
+
+void
+InstrQueryStart(QueryInstrumentation *qinstr)
+{
+	if (qinstr->instr.need_timer)
+		InstrStartTimer(&qinstr->instr);
+
+	/* save the global counters at start, if needed */
+	if (qinstr->need_bufusage)
+		qinstr->usage_start.bufusage = pgBufferUsage;
+	if (qinstr->need_walusage)
+		qinstr->usage_start.walusage = pgWalUsage;
+}
+
+void
+InstrQueryStop(QueryInstrumentation *qinstr)
+{
+	if (qinstr->instr.need_timer)
+		InstrStopTimer(&qinstr->instr, &qinstr->instr.total);
+
+	/* Add what the global counters advanced by since InstrQueryStart */
+	if (qinstr->need_bufusage)
+		BufferUsageAccumDiff(&qinstr->instr.bufusage,
+							 &pgBufferUsage, &qinstr->usage_start.bufusage);
+	if (qinstr->need_walusage)
+		WalUsageAccumDiff(&qinstr->instr.walusage,
+						  &pgWalUsage, &qinstr->usage_start.walusage);
+}
+
+/*
+ * Total buffer/WAL usage of a statement so far, as of the last
+ * InstrQueryStop.  In a parallel leader this includes what its workers did
+ * on behalf of the statement.
+ */
+void
+InstrTotalUsage(const QueryInstrumentation *qinstr, BufferUsage *bufusage,
+				WalUsage *walusage)
+{
+	if (bufusage)
+		*bufusage = qinstr->instr.bufusage;
+	if (walusage)
+		*walusage = qinstr->instr.walusage;
 }
 
 /*
@@ -416,7 +437,7 @@ InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage,
 /* Node instrumentation handling */
 
 /*
- * Query instrumentation handling
+ * Query entries that can have child entries
  *
  * See QueryInstrumentation, and "Memory" in README.instrument.
  */
@@ -452,7 +473,8 @@ ResOwnerReleaseInstrumentation(Datum res)
 }
 
 /*
- * Allocate a query entry, to be released with InstrQueryFree.
+ * Allocate a query entry that can have child entries, to be released with
+ * InstrQueryFree.
  *
  * The entry is handed to the current ResourceOwner right away, which releases
  * it on abort.  See "Memory" in README.instrument.
@@ -467,9 +489,9 @@ InstrQueryAlloc(int instrument_options)
 	/* Make sure we can't fail between allocating and registering the entry */
 	ResourceOwnerEnlarge(CurrentResourceOwner);
 
-	qinstr = MemoryContextAllocZero(TopMemoryContext,
-									sizeof(QueryInstrumentation));
-	qinstr->instrument_options = instrument_options;
+	qinstr = MemoryContextAlloc(TopMemoryContext,
+								sizeof(QueryInstrumentation));
+	InstrQueryInit(qinstr, instrument_options);
 
 	qinstr->owner = CurrentResourceOwner;
 	ResourceOwnerRemember(qinstr->owner, PointerGetDatum(qinstr),
@@ -485,6 +507,8 @@ InstrQueryAlloc(int instrument_options)
 void
 InstrQueryFree(QueryInstrumentation *qinstr)
 {
+	Assert(qinstr->owner != NULL);
+
 	ResourceOwnerForget(qinstr->owner, PointerGetDatum(qinstr),
 						&instrumentation_resowner_desc);
 	InstrQueryRelease(qinstr);
@@ -497,6 +521,13 @@ InstrQueryFree(QueryInstrumentation *qinstr)
 static MemoryContext
 InstrQueryGetContext(QueryInstrumentation *qinstr)
 {
+	/*
+	 * Entries in caller-provided memory, which no resource owner is
+	 * responsible for, cannot have children.
+	 */
+	if (qinstr->owner == NULL)
+		elog(ERROR, "query instrumentation entry cannot have child entries");
+
 	/*
 	 * The entry is registered with a resource owner already, so the context
 	 * can go below TopMemoryContext right away.
@@ -528,7 +559,6 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 {
 	memset(instr, 0, sizeof(NodeInstrumentation));
 	InstrInitOptions(&instr->instr, instrument_options);
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
 	instr->async_mode = async_mode;
 }
 

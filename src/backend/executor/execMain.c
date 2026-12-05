@@ -259,24 +259,34 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
 	estate->es_top_eflags = eflags;
 	estate->es_instrument = queryDesc->instrument_options;
-
-	/*
-	 * Set up the query's instrumentation entry when per-node instrumentation
-	 * is requested (EXPLAIN ANALYZE).  It owns the plan nodes' entries, which
-	 * do not live in the per-query memory, see InstrQueryAlloc.
-	 */
-	if (queryDesc->instrument_options)
-		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options);
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
-	 * Set up query-level instrumentation if extensions have requested it via
-	 * query_instr_options. Ensure an extension has not allocated query_instr
-	 * itself.
+	 * Set up the query's instrumentation entry.
+	 *
+	 * With per-node instrumentation (EXPLAIN ANALYZE), it owns the plan
+	 * nodes' entries, which do not live in the per-query memory, see
+	 * InstrQueryAlloc.
+	 *
+	 * Extensions request timing, buffer or WAL usage of the query as a whole
+	 * via query_instr_options, and read query_instr afterwards; ensure none
+	 * has allocated it itself.
 	 */
 	Assert(queryDesc->query_instr == NULL);
+	if (queryDesc->instrument_options)
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options |
+												 queryDesc->query_instr_options);
 	if (queryDesc->query_instr_options)
-		queryDesc->query_instr = InstrAlloc(queryDesc->query_instr_options);
+	{
+		if (estate->es_query_instr)
+			queryDesc->query_instr = estate->es_query_instr;
+		else
+		{
+			queryDesc->query_instr = palloc_object(QueryInstrumentation);
+			InstrQueryInit(queryDesc->query_instr,
+						   queryDesc->query_instr_options);
+		}
+	}
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -361,7 +371,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+		InstrQueryStart(queryDesc->query_instr);
 	if (ExecNeedsInstrRun(estate))
 		InstrRunStart(estate->es_query_instr);
 
@@ -417,7 +427,7 @@ standard_ExecutorRun(QueryDesc *queryDesc,
 	if (ExecNeedsInstrRun(estate))
 		InstrRunStop();
 	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+		InstrQueryStop(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 }
@@ -467,7 +477,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 
 	/* Allow instrumentation of Executor overall runtime */
 	if (queryDesc->query_instr)
-		InstrStart(queryDesc->query_instr);
+		InstrQueryStart(queryDesc->query_instr);
 	if (ExecNeedsInstrRun(estate))
 		InstrRunStart(estate->es_query_instr);
 
@@ -481,7 +491,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 	if (ExecNeedsInstrRun(estate))
 		InstrRunStop();
 	if (queryDesc->query_instr)
-		InstrStop(queryDesc->query_instr);
+		InstrQueryStop(queryDesc->query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 

@@ -1359,6 +1359,7 @@ InlineCodeBlock
 InsertStmt
 InstrRun
 InstrStackState
+InstrUsage
 Instrumentation
 Int128AggState
 Int8TransTypeData

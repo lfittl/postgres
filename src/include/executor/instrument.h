@@ -57,7 +57,7 @@ typedef struct WalUsage
 	int64		wal_buffers_full;	/* # of times the WAL buffers became full */
 } WalUsage;
 
-/* Flag bits included in InstrAlloc's instrument_options bitmask */
+/* Flag bits included in the instrument_options bitmask */
 typedef enum InstrumentOption
 {
 	INSTRUMENT_TIMER = 1 << 0,	/* needs timer (and row counts) */
@@ -69,37 +69,37 @@ typedef enum InstrumentOption
 } InstrumentOption;
 
 /*
+ * A set of buffer and WAL usage counters
+ */
+typedef struct InstrUsage
+{
+	BufferUsage bufusage;
+	WalUsage	walusage;
+} InstrUsage;
+
+/*
  * Instrumentation base class for capturing time and WAL/buffer usage
  *
- * There are two ways WAL/buffer usage is measured, see README.instrument:
+ * An entry with need_stack set, as used by the per-node instrumentation, is
+ * pushed onto the instrumentation stack while it runs, so that all buffer/WAL
+ * activity gets recorded directly in it.  Its counters are for display only,
+ * and never part of any total.  Such an entry may only be pushed within an
+ * instrumentation run (see InstrRunStart), which is what takes it off the
+ * stack again if an error abandons the code being measured.
  *
- * If used directly (InstrAlloc, or a zero initialized struct followed by
- * InstrInitOptions), by snapshot-based diffing of the global
- * pgBufferUsage/pgWalUsage counters: a snapshot is taken at InstrStart and
- * subtracted at InstrStop.  This is how statements and other sections of code
- * are measured.  It needs no special handling for transaction aborts.
+ * To measure a statement, or any other section of code, as a whole, use a
+ * QueryInstrumentation instead.
  *
- * Entries with need_stack set, as used by the per-node instrumentation, are
- * instead pushed onto the instrumentation stack while they run, so that all
- * activity gets recorded directly in them (the diff flags are ignored).  Their
- * counters are for display only, and never part of any total.  Such entries
- * may only be pushed within an instrumentation run (see InstrRunStart), which
- * is what takes them off the stack again if an error abandons the code being
- * measured.
+ * InstrStart/InstrStop may be called multiple times.
  */
 typedef struct Instrumentation
 {
 	/* Parameters set at creation: */
 	bool		need_timer;		/* true if we need timer data */
-	bool		need_bufusage;	/* true if we need buffer usage data */
-	bool		need_walusage;	/* true if we need WAL usage data */
-	bool		need_stack;		/* true if WAL/buffer usage is tracked via
-								 * instr_stack instead */
+	bool		need_stack;		/* true if we need WAL/buffer usage data, i.e.
+								 * the entry goes on the stack while running */
 	/* Internal state keeping: */
 	instr_time	starttime;		/* start time of last InstrStart */
-	BufferUsage bufusage_start; /* snapshot at start, for snapshot-based
-								 * diffing */
-	WalUsage	walusage_start; /* ditto */
 	/* Accumulated statistics: */
 	instr_time	total;			/* total runtime */
 	BufferUsage bufusage;		/* total buffer usage */
@@ -109,32 +109,61 @@ typedef struct Instrumentation
 /*
  * Query-related instrumentation tracking.
  *
- * A QueryInstrumentation is set up by the executor for a statement that is
- * instrumented per plan node.  It owns the instrumentation entries of the
- * statement, i.e. those of its plan nodes: they are its child entries.
+ * A QueryInstrumentation measures a statement, whether a query or a utility
+ * command, or a comparable unit of work such as planning or VACUUM of one
+ * relation, as a whole.  For that it does not use the instrumentation stack:
+ * buffer and WAL usage is measured by diffing the global
+ * pgBufferUsage/pgWalUsage counters, of which a copy is taken at
+ * InstrQueryStart and subtracted at InstrQueryStop.  That includes everything
+ * that happened in between, whoever caused it, so nested statements are part
+ * of the statement that ran them, and it needs no special handling for
+ * transaction aborts.
  *
- * Child entries can be current on the instrumentation stack at the time an
- * error abandons the statement, and stay so until the abort of the
- * (sub)transaction resets the stack.  They therefore cannot live in the
- * per-query memory, which error cleanup may release earlier.  Instead, they
- * are kept in a memory context of their own, which is released along with the
- * QueryInstrumentation: by InstrQueryFree, or on abort by the resource owner
- * it is registered with.
+ * The QueryInstrumentation the executor sets up for a statement that is
+ * instrumented per plan node also owns the instrumentation entries of its
+ * plan nodes: they are its child entries.  Child entries can be current on
+ * the instrumentation stack at the time an error abandons the statement, and
+ * stay so until the abort of the (sub)transaction resets the stack.  They
+ * therefore cannot live in the per-query memory, which error cleanup may
+ * release earlier.  Instead, they are kept in a memory context of their own,
+ * which is released along with the QueryInstrumentation: by InstrQueryFree,
+ * or on abort by the resource owner it is registered with.
  *
  * Usage:
- * - Allocate with InstrQueryAlloc, and release with InstrQueryFree
- * - Allocate child entries with InstrAllocNode
- * - Bracket the code that pushes them with InstrRunStart/InstrRunStop
+ * - Set up caller-provided memory with InstrQueryInit; or, for an entry that
+ *   is to have child entries, allocate with InstrQueryAlloc, and release with
+ *   InstrQueryFree
+ * - Call InstrQueryStart before the activity you want to measure
+ * - Call InstrQueryStop afterwards
+ * - Read the totals with InstrTotalUsage
+ *
+ * InstrQueryStart/InstrQueryStop may be called multiple times, e.g. once for
+ * each fetch from a cursor.
+ *
+ * For child entries, allocate them with InstrAllocNode, and bracket the code
+ * that pushes them with InstrRunStart/InstrRunStop.
  *
  * See README.instrument for details.
  */
 struct ResourceOwnerData;
 typedef struct QueryInstrumentation
 {
+	/* time, and buffer/WAL usage (read the latter with InstrTotalUsage) */
+	Instrumentation instr;
+
 	/* Original instrument_options flags used to create this instrumentation */
 	int			instrument_options;
 
-	/* Resource owner responsible for the entry until it is released */
+	bool		need_bufusage;	/* true if we need buffer usage data */
+	bool		need_walusage;	/* true if we need WAL usage data */
+
+	/* the global counters at the last InstrQueryStart */
+	InstrUsage	usage_start;
+
+	/*
+	 * Resource owner responsible for the entry until it is released, or NULL
+	 * for an entry in caller-provided memory, which cannot have child entries
+	 */
 	struct ResourceOwnerData *owner;
 
 	/*
@@ -262,7 +291,6 @@ InstrPopStack(Instrumentation *instr)
 		: &instr_sink;
 }
 
-extern Instrumentation *InstrAlloc(int instrument_options);
 extern void InstrInitOptions(Instrumentation *instr, int instrument_options);
 extern void InstrStart(Instrumentation *instr);
 extern void InstrStop(Instrumentation *instr);
@@ -270,6 +298,12 @@ extern void InstrAccumStack(Instrumentation *dst, Instrumentation *add);
 
 extern QueryInstrumentation *InstrQueryAlloc(int instrument_options);
 extern void InstrQueryFree(QueryInstrumentation *qinstr);
+extern void InstrQueryInit(QueryInstrumentation *qinstr,
+						   int instrument_options);
+extern void InstrQueryStart(QueryInstrumentation *qinstr);
+extern void InstrQueryStop(QueryInstrumentation *qinstr);
+extern void InstrTotalUsage(const QueryInstrumentation *qinstr,
+							BufferUsage *bufusage, WalUsage *walusage);
 
 extern void InstrRunStart(QueryInstrumentation *qinstr);
 extern void InstrRunStop(void);
