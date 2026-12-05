@@ -144,6 +144,7 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
 	EState	   *estate;
 	MemoryContext oldcontext;
+	bool		is_cursor;
 
 	/* sanity checks: queryDesc must not be started already */
 	Assert(queryDesc != NULL);
@@ -246,6 +247,8 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 */
 	estate->es_snapshot = RegisterSnapshot(queryDesc->snapshot);
 	estate->es_crosscheck_snapshot = RegisterSnapshot(queryDesc->crosscheck_snapshot);
+	is_cursor = (eflags & EXEC_FLAG_CURSOR) != 0;
+	eflags &= ~EXEC_FLAG_CURSOR;	/* only of interest here */
 	estate->es_top_eflags = eflags;
 	estate->es_instrument = queryDesc->instrument_options;
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
@@ -265,7 +268,19 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	 * entries, and takes care of the instrumentation stack on abort.
 	 */
 	if (queryDesc->instrument_options)
+	{
 		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options);
+
+		/*
+		 * A cursor's query is run piecemeal by different statements (e.g.
+		 * each FETCH), so pass on its usage after every run, to have it
+		 * attributed to the statement that caused it.  Other queries pass it
+		 * on once, when finalized, with the same result, since nothing else
+		 * becomes current in between.
+		 */
+		if (is_cursor)
+			InstrQueryPassOnEachRun(estate->es_query_instr);
+	}
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or

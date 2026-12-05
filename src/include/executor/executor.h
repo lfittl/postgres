@@ -73,6 +73,7 @@ typedef struct FullTransactionId FullTransactionId;
 #define EXEC_FLAG_MARK				0x0010	/* need mark/restore */
 #define EXEC_FLAG_SKIP_TRIGGERS		0x0020	/* skip AfterTrigger setup */
 #define EXEC_FLAG_WITH_NO_DATA		0x0040	/* REFRESH ... WITH NO DATA */
+#define EXEC_FLAG_CURSOR			0x0080	/* run piecemeal, as a cursor */
 
 
 /* Hook for plugins to get control in ExecutorStart() */

@@ -69,6 +69,16 @@ typedef enum InstrumentOption
 } InstrumentOption;
 
 /*
+ * Buffer and WAL usage kept apart from the counters of a stack entry, e.g.
+ * what a query entry has passed on so far, see QueryInstrumentation
+ */
+typedef struct InstrUsage
+{
+	BufferUsage bufusage;
+	WalUsage	walusage;
+} InstrUsage;
+
+/*
  * Instrumentation base class for capturing time and WAL/buffer usage
  *
  * If used directly (InstrAlloc, or a zero initialized struct followed by
@@ -93,8 +103,11 @@ typedef struct Instrumentation
 	bool		need_walusage;	/* true if we need WAL usage data */
 	bool		need_stack;		/* true if WAL/buffer usage is tracked via
 								 * instr_stack instead */
+	bool		track_touched;	/* child of an entry that passes on usage
+								 * after each run, see InstrQueryPassOnRun */
 	/* Internal state keeping: */
 	bool		on_stack;		/* true if currently on instr_stack */
+	bool		touched;		/* pushed since its usage was last passed on */
 	instr_time	starttime;		/* start time of last InstrStart */
 	BufferUsage bufusage_start; /* snapshot at start, for snapshot-based
 								 * diffing */
@@ -131,8 +144,22 @@ typedef struct QueryInstrumentation
 	/* Original instrument_options flags used to create this instrumentation */
 	int			instrument_options;
 
+	/*
+	 * For an entry that passes on its usage after each run (see
+	 * InstrQueryPassOnEachRun), what has been passed on so far: the
+	 * statement's total, and, parallel to children, each child's counters.
+	 * While the statement runs, the counters of the entry itself and of its
+	 * children only hold what has not been passed on yet; finalization puts
+	 * the totals back.  child_passed is only set up once such an entry is
+	 * stopped with children.
+	 */
+	InstrUsage	passed;
+	InstrUsage *child_passed;
+
 	/* total computed and passed on, see InstrQueryPassOnUsage */
 	bool		finalized;
+
+	bool		pass_on_each_run;	/* see InstrQueryPassOnEachRun */
 
 	/* Resource owner responsible for the entry until it is released */
 	struct ResourceOwnerData *owner;
@@ -253,6 +280,7 @@ InstrPushStack(Instrumentation *instr)
 	instr_stack.entries[instr_stack.stack_size++] = instr;
 	instr_stack.current = instr;
 	instr->on_stack = true;
+	instr->touched = true;
 }
 
 /*
@@ -287,6 +315,7 @@ extern void InstrQueryFree(QueryInstrumentation *qinstr);
 extern void InstrQueryStart(QueryInstrumentation *instr);
 extern void InstrQueryStop(QueryInstrumentation *instr);
 extern void InstrQueryStopFinalize(QueryInstrumentation *instr);
+extern void InstrQueryPassOnEachRun(QueryInstrumentation *qinstr);
 
 extern void InstrStartParallelQuery(void);
 extern void InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage);
@@ -301,6 +330,7 @@ extern NodeInstrumentation *InstrAllocNode(QueryInstrumentation *qinstr,
 extern void InstrInitNode(NodeInstrumentation *instr, int instrument_options,
 						  bool async_mode);
 extern void InstrStartNode(NodeInstrumentation *instr);
+extern void InstrStartNodeShutdown(NodeInstrumentation *instr);
 extern void InstrStopNode(NodeInstrumentation *instr, double nTuples);
 extern void InstrUpdateTupleCount(NodeInstrumentation *instr, double nTuples);
 extern void InstrEndLoop(NodeInstrumentation *instr);
