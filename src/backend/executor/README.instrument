@@ -81,7 +81,10 @@ themselves are left as they are: EXPLAIN computes the inclusive numbers it
 shows by summing up each subtree when it prints the plan.
 
 Not every entry goes on the stack: one that only measures time is never
-pushed, as time is measured independently of the stack.
+pushed, as time is measured independently of the stack.  Query entries are
+the exception.  They go on the stack whenever they run, even if only time
+was requested, so that the innermost running statement can always be found,
+which the handling of parallel workers relies on (see below).
 
 
 Statement Totals
@@ -143,11 +146,14 @@ popping everything above it, and passes on the entry's total.
 
 The abort cleanup does the same as a regular finalization, and an entry
 remembers that it has passed on its total, so that this happens only once.
-An error after an entry was finalized therefore counts nothing twice.  If an
-abort releases several query entries, each passes on its total to the entry
-that is current at that point.  The activity of all of them thus ends up in
-the entry that was current when the outermost one started, whichever order
-the resource owner releases them in.
+An error after an entry was finalized therefore counts nothing twice.
+
+If an entry is finalized while query entries above it are still on the
+stack, as when an error unwinds through nested statements, those pass on
+their totals right then, innermost first, while what ran them is still right
+below them.  That keeps the activity of a failed nested statement attached
+to the statement that ran it, whichever order the resource owner cleanup
+releases the entries in later.
 
 Child entries need no cleanup of their own: they are popped along with
 everything else above their query entry, and their counters are part of its
@@ -192,23 +198,31 @@ Parallel Query
 
 When a parallel worker is done, it reports its total buffer and WAL usage
 for its part of the query to the leader.  It measures that with a query
-entry of its own, so the total includes what its plan nodes did.  The leader
-adds it directly to the query entry of the statement that launched the
-workers, so that it becomes part of the query's total.  The WAL usage is
-also added to the global pgWalUsage counters, which are still kept updated
-alongside the stack.
+entry of its own, so the total includes what its plan nodes did.
 
-The usage does not go to the current entry, as the leader's own activity
-would: at that point that is typically the Gather node, where EXPLAIN would
-then show the workers' activity twice, once from this total and once from
-the workers' per-node statistics for the Gather's child nodes.  Only if the
-statement has no query entry that tracks buffer or WAL usage, and thus no
-plan node entries on the stack either, is it added to the current entry.
+Each worker also reports its own activity to the cumulative statistics
+system, so the leader must never count it again.  What it imports from its
+workers therefore goes to a separate worker part of a query entry, never to
+the counters of an entry on the stack, and so never to the session totals.
+It goes to the query entry of the statement that launched the workers, or,
+if that has no entry, or the work is e.g. a parallel index build, to the
+innermost query entry on the stack.  If there is none, nobody is interested
+and it is dropped.
+
+When a query entry is finalized, its worker part is passed on like its own
+activity, but to the worker part of the enclosing query entry.  Consumers
+read the complete totals, own activity and worker part, through
+InstrTotalUsage().
 
 With per-node instrumentation, a worker also reports its per-node
 statistics.  The leader keeps those apart from its own node entries.  They
 are for display only: EXPLAIN combines them with the leader's when it prints
 the plan.
+
+Since plan node counters never receive worker usage, a plan node keeps a
+separate worker part for display, which receives what the workers of
+statements it ran did.  A query's own workers show on the nodes they ran
+instead, through their per-node statistics.
 
 
 Rules
@@ -223,12 +237,18 @@ Rules
 
 * Read the totals of a statement with InstrTotalUsage(), and only once its
   query entry has been finalized: the entry's own counters do not include
-  its children before that.
+  its children before that, and never include the worker part.
 
 * Read a child entry's counters, e.g. those of a plan node, only once its
   query entry has been finalized.  Until then, the child entries of a query
   that passes on its usage after each run, e.g. a cursor's, only hold what
   has not been passed on yet, see InstrQueryPassOnEachRun.
 
+* Only register entries that describe this process' activity as children,
+  never copies of what other processes measured.
+
 * Allocate child entries with InstrAllocNode or InstrAllocChild, which place
   them in their query entry's memory context.
+
+* Never add what was imported from parallel workers to the counters of an
+  entry that may go on the stack; it belongs in a query entry's worker part.
