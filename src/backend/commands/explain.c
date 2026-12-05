@@ -341,7 +341,7 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 						 QueryEnvironment *queryEnv)
 {
 	PlannedStmt *plan;
-	Instrumentation instr = {0};
+	QueryInstrumentation *instr = NULL;
 	BufferUsage bufusage;
 	int			instrument_options = INSTRUMENT_TIMER;
 	MemoryContextCounters mem_counters;
@@ -351,7 +351,7 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 	if (es->buffers)
 		instrument_options |= INSTRUMENT_BUFFERS;
 
-	InstrInitOptions(&instr, instrument_options);
+	instr = InstrQueryAllocInContext(instrument_options);
 
 	if (es->memory)
 	{
@@ -369,23 +369,29 @@ standard_ExplainOneQuery(Query *query, int cursorOptions,
 		saved_ctx = MemoryContextSwitchTo(planner_ctx);
 	}
 
-	InstrStart(&instr);
+	InstrQueryStart(instr);
 
 	/* plan the query */
 	plan = pg_plan_query(query, queryString, cursorOptions, params, es);
 
-	InstrStop(&instr);
-	bufusage = instr.bufusage;
+	if (es->memory)
+		MemoryContextSwitchTo(saved_ctx);
+
+	/*
+	 * Finalize only after switching back, so that the instrumentation's
+	 * memory context gets reparented to our context rather than the planner
+	 * one, where it would be counted as planner memory.
+	 */
+	InstrQueryStopFinalize(instr);
 
 	if (es->memory)
-	{
-		MemoryContextSwitchTo(saved_ctx);
 		MemoryContextMemConsumed(planner_ctx, &mem_counters);
-	}
+
+	InstrTotalUsage(instr, &bufusage, NULL);
 
 	/* run it (if needed) and produce output */
 	ExplainOnePlan(plan, into, es, queryString, params, queryEnv,
-				   &instr.total, (es->buffers ? &bufusage : NULL),
+				   &instr->instr.total, (es->buffers ? &bufusage : NULL),
 				   es->memory ? &mem_counters : NULL);
 }
 
@@ -580,6 +586,10 @@ ExplainOnePlan(PlannedStmt *plannedstmt, IntoClause *into, ExplainState *es,
 
 	/* call ExecutorStart to prepare the plan for execution */
 	ExecutorStart(queryDesc, eflags);
+
+	/* Point the SERIALIZE receiver at the now-created query instrumentation. */
+	if (es->serialize != EXPLAIN_SERIALIZE_NONE)
+		SetExplainSerializeQueryInstr(dest, queryDesc->estate->es_query_instr);
 
 	/* Execute the plan for statistics if asked for */
 	if (es->analyze)
