@@ -30,14 +30,15 @@ QueryInstrumentation   A query entry, measuring one statement.  Child entries
 NodeInstrumentation    A child entry of a query entry, with per-plan-node
                        statistics (tuple counts, loops, startup time, etc.).
 
+TriggerInstrumentation A child entry per trigger, counting its firings.  Its
+                       buffer/WAL usage, including that of parallel workers
+                       launched by statements it ran, is shown with the
+                       trigger, and is not included in the plan node that
+                       fired it.
+
 Other code can register a plain Instrumentation as a child entry as well, to
 measure a part of a statement separately, as the EXPLAIN (SERIALIZE)
 receiver does.
-
-Note that TriggerInstrumentation also builds on Instrumentation, but only
-measures the time and firings of a trigger.  It is currently not a child
-entry and does not go on the stack. Instead, a trigger's buffer and WAL
-usage is counted in whichever entry is current while it runs.
 
 
 The Stack
@@ -250,8 +251,8 @@ Rules
 * Only register entries that describe this process' activity as children,
   never copies of what other processes measured.
 
-* Allocate child entries with InstrAllocNode or InstrAllocChild, which place
-  them in their query entry's memory context.
+* Allocate child entries with InstrAllocNode, InstrAllocTrigger or
+  InstrAllocChild, which place them in their query entry's memory context.
 
 * Never add what was imported from parallel workers to the counters of an
   entry that may go on the stack; it belongs in a query entry's worker part.
