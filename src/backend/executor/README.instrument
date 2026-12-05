@@ -76,26 +76,51 @@ node, whose counters thus do include the queries it ran.  The child entries
 themselves are left as they are: EXPLAIN computes the inclusive numbers it
 shows by summing up each subtree when it prints the plan.
 
-A query can also be run in several steps: each FETCH from a cursor runs the
-cursor's query a bit further, with other statements running in between.  The
-executor has the query entry of a cursor (EXEC_FLAG_CURSOR) pass on its
-usage whenever it is stopped at the end of such a step, so that the activity
-of each step goes to whatever ran it, as it would without the entry.  To
-keep this cheap for a cursor that is read in many small steps, only the
-child entries that were pushed during the step are visited, as recognized by
-their touched flag.  Their counters, and the entry's own, are zeroed once
-passed on, with what was passed on so far kept aside, and put back when the
-entry is finalized.  Thus, the counters of a cursor's entry and of its child
-entries only hold their totals once the entry is finalized, which is when
-consumers read them anyway.
-
 Not every entry goes on the stack.  One that only measures time is never
 pushed, as time is measured independently of the stack.  Plain
-Instrumentation entries are not pushed either: they still take snapshots of
-the global counters pgBufferUsage and pgWalUsage, which are kept updated
-alongside the stack.  That covers query-level measurements such as
-QueryDesc->query_instr, which pg_stat_statements and auto_explain use, and
-measurements outside of the executor.
+Instrumentation entries, which are used on their own and not as children of
+a query entry, are not pushed either: they still take snapshots of the
+global counters pgBufferUsage and pgWalUsage, which are kept updated
+alongside the stack.
+
+
+Statement Totals
+----------------
+
+The executor sets up a query entry for a statement whenever somebody asks
+for instrumentation, be it per plan node, as EXPLAIN ANALYZE does, or just
+for the statement as a whole, as pg_stat_statements does.  The total of the
+statement is the entry's own counters plus those of its child entries, as
+added up when the entry is finalized.  Consumers read it with
+InstrTotalUsage(), once the entry has been finalized.
+
+A statement run while another one executes, e.g. through SPI from a
+function, is a nested statement.  If it has a query entry, passing on its
+total takes its activity to what ran it, typically a plan node of the
+enclosing statement, and through that to the enclosing statement's total.  A
+statement that nobody asked to instrument has no entry: its activity goes
+straight to the entry that is current while it runs, which is the same entry
+that a total would have been passed on to.
+
+A statement can also be run in several steps: each FETCH from a cursor runs
+the cursor's query a bit further, with other statements running in between.
+The executor has the query entry of a cursor (EXEC_FLAG_CURSOR) pass on its
+usage whenever it is popped at the end of such a step, so that the activity
+of each step goes to the statement that caused it, as it would for a
+statement without an entry.  To keep this cheap for a cursor that is read in
+many small steps, only the child entries that were pushed during the step
+are visited, as recognized by their touched flag.  Their counters, and the
+entry's own, are zeroed once passed on, with what was passed on so far kept
+aside, and put back when the entry is finalized.  Thus, the counters of a
+cursor's entry and of its child entries only hold their totals once the
+entry is finalized, which is when consumers read them anyway.  Other
+statements pass on their total only once, when finalized, which has the same
+result, since nothing else becomes current in between.
+
+Utility statements are measured by their consumer, e.g. pg_stat_statements,
+with a query entry that lives in the consumer's stack frame rather than
+being tied to a resource owner, since the command may end the transaction
+while running.  The consumer must finalize it from a PG_FINALLY block.
 
 
 Abort Safety
@@ -131,10 +156,12 @@ after portal memory has already been released.  A query entry and its child
 entries therefore cannot live in the per-query memory.
 
 A query entry is allocated on its own in TopMemoryContext and registered
-with the resource owner right away.  Its child entries go into a memory
-context of their own, below TopMemoryContext, which is created when the
-first one is allocated.  The entry is released along with that context, by
-the executor in ExecutorEnd, or by the resource owner on abort.
+with the resource owner right away.  It gets a memory context for its child
+entries, below TopMemoryContext, only when the first one is allocated: a
+statement measured only as a whole has no child entries, and setting up a
+memory context for each would be a noticeable cost for short statements.
+The entry is released along with that context, by the executor in
+ExecutorEnd, or by the resource owner on abort.
 
 
 Parallel Query
@@ -166,8 +193,9 @@ Rules
 * A child entry's counters must not change after its query entry has been
   finalized.  Such activity would not be part of any total.
 
-* A query entry's own counters only include its children once it has been
-  finalized.
+* Read the totals of a statement with InstrTotalUsage(), and only once its
+  query entry has been finalized: the entry's own counters do not include
+  its children before that.
 
 * Read a child entry's counters, e.g. those of a plan node, only once its
   query entry has been finalized.  Until then, the child entries of a cursor
