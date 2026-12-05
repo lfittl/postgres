@@ -25,10 +25,7 @@
 #include "utils/memutils.h"
 #include "utils/resowner.h"
 
-BufferUsage pgBufferUsage;
-static BufferUsage save_pgBufferUsage;
 WalUsage	pgWalUsage;
-static WalUsage save_pgWalUsage;
 Instrumentation instr_top;
 InstrStackState instr_stack = {
 	.stack_space = 0,
@@ -69,27 +66,17 @@ InstrStackGrow(void)
 }
 
 /* General purpose instrumentation handling */
-Instrumentation *
-InstrAlloc(int instrument_options)
+static inline bool
+InstrNeedStack(int instrument_options)
 {
-	Instrumentation *instr = palloc0_object(Instrumentation);
-
-	InstrInitOptions(instr, instrument_options);
-	return instr;
+	return (instrument_options & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
 }
 
 void
 InstrInitOptions(Instrumentation *instr, int instrument_options)
 {
-	instr->need_bufusage = (instrument_options & INSTRUMENT_BUFFERS) != 0;
-	instr->need_walusage = (instrument_options & INSTRUMENT_WAL) != 0;
+	instr->need_stack = InstrNeedStack(instrument_options);
 	instr->need_timer = (instrument_options & INSTRUMENT_TIMER) != 0;
-}
-
-static inline bool
-InstrNeedStack(int instrument_options)
-{
-	return (instrument_options & (INSTRUMENT_BUFFERS | INSTRUMENT_WAL)) != 0;
 }
 
 static inline void
@@ -116,45 +103,8 @@ InstrStopTimer(Instrumentation *instr, instr_time *accum_time)
 }
 
 /*
- * Common part of InstrStart and InstrStartNode: start the timer, and enter
- * the entry onto the instrumentation stack.
- *
- * The snapshot-based diffing (see struct comment in instrument.h) lives only
- * in InstrStart and InstrStop: node instrumentation never measures that way,
- * so keeping the checks out of here keeps them out of InstrStartNode and
- * InstrStopNode.  (The specialized ExecProcNode wrappers below don't use
- * either.)
- */
-static inline void
-InstrStartCommon(Instrumentation *instr)
-{
-	if (instr->need_timer)
-		InstrStartTimer(instr);
-
-	if (instr->need_stack)
-		InstrPushStack(instr);
-}
-
-inline void
-InstrStart(Instrumentation *instr)
-{
-	InstrStartCommon(instr);
-
-	if (!instr->need_stack)
-	{
-		/* save buffer usage totals at start, if needed */
-		if (instr->need_bufusage)
-			instr->bufusage_start = pgBufferUsage;
-
-		if (instr->need_walusage)
-			instr->walusage_start = pgWalUsage;
-	}
-}
-
-/*
  * Helper for InstrStop() and InstrStopNode(), to avoid code duplication
- * despite slightly different needs about how time is accumulated.  Like
- * InstrStartCommon, this omits the snapshot-based diffing.
+ * despite slightly different needs about how time is accumulated.
  */
 static inline void
 InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
@@ -168,22 +118,26 @@ InstrStopCommon(Instrumentation *instr, instr_time *accum_time)
 		InstrPopStack(instr);
 }
 
+static inline void
+InstrStartInternal(Instrumentation *instr)
+{
+	if (instr->need_timer)
+		InstrStartTimer(instr);
+
+	if (instr->need_stack)
+		InstrPushStack(instr);
+}
+
+void
+InstrStart(Instrumentation *instr)
+{
+	InstrStartInternal(instr);
+}
+
 void
 InstrStop(Instrumentation *instr)
 {
 	InstrStopCommon(instr, &instr->total);
-
-	if (!instr->need_stack)
-	{
-		/* Add delta of buffer usage since InstrStart to the totals */
-		if (instr->need_bufusage)
-			BufferUsageAccumDiff(&instr->bufusage,
-								 &pgBufferUsage, &instr->bufusage_start);
-
-		if (instr->need_walusage)
-			WalUsageAccumDiff(&instr->walusage,
-							  &pgWalUsage, &instr->walusage_start);
-	}
 }
 
 static void InstrQueryFinish(QueryInstrumentation *qinstr, bool allow_stopped);
@@ -242,7 +196,7 @@ InstrStopFinalizeInternal(Instrumentation *instr, bool allow_stopped)
 
 	if (!(allow_stopped && instr->need_timer &&
 		  INSTR_TIME_IS_ZERO(instr->starttime)))
-		InstrStop(instr);
+		InstrStopCommon(instr, &instr->total);
 }
 
 /* Query instrumentation handling */
@@ -414,7 +368,9 @@ InstrQueryRelease(QueryInstrumentation *qinstr)
 {
 	MemoryContext instr_cxt = qinstr->instr_cxt;
 
-	pfree(qinstr);
+	/* Unless the entry is part of its context, it is freed on its own */
+	if (!qinstr->in_context)
+		pfree(qinstr);
 
 	if (instr_cxt != NULL)
 		MemoryContextDelete(instr_cxt);
@@ -448,7 +404,7 @@ InstrQueryAlloc(int instrument_options)
 /*
  * Initialize a query entry in caller-provided memory, for measuring a utility
  * statement, which may end the transaction while running and with it any
- * resource owner.
+ * resource owner, or a short unit of work such as planning.
  *
  * Such an entry is never handed to a resource owner and cannot have child
  * entries.  The caller must ensure InstrQueryStopFinalize runs even on error,
@@ -471,14 +427,36 @@ InstrQueryInit(QueryInstrumentation *qinstr, int instrument_options)
 void
 InstrQueryFree(QueryInstrumentation *qinstr)
 {
-	/* Entries in caller-provided memory are not released this way */
-	Assert(qinstr->owner != NULL);
+	Assert(!qinstr->in_context && qinstr->owner != NULL);
 
 	/* Make sure nothing is lost if the caller did not finalize the entry */
 	InstrQueryFinish(qinstr, true);
 
 	ResourceOwnerForgetInstrumentation(qinstr->owner, qinstr);
 	InstrQueryRelease(qinstr);
+}
+
+/*
+ * Allocate a query entry in a memory context of its own, which goes away with
+ * the current memory context, so that the caller does not have to release it.
+ * See "Memory" in README.instrument.
+ */
+QueryInstrumentation *
+InstrQueryAllocInContext(int instrument_options)
+{
+	QueryInstrumentation *instr;
+	MemoryContext instr_cxt;
+
+	instr_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									  "Instrumentation",
+									  ALLOCSET_SMALL_SIZES);
+
+	instr = MemoryContextAlloc(instr_cxt, sizeof(QueryInstrumentation));
+	InstrQueryInit(instr, instrument_options);
+	instr->instr_cxt = instr_cxt;
+	instr->in_context = true;
+
+	return instr;
 }
 
 /*
@@ -512,16 +490,42 @@ InstrQueryGetContext(QueryInstrumentation *qinstr)
 void
 InstrQueryStart(QueryInstrumentation *qinstr)
 {
+	/*
+	 * An entry from InstrQueryAllocInContext is handed to the current
+	 * ResourceOwner on its first start, which stays responsible for it until
+	 * InstrQueryStopFinalize (or abort).
+	 */
+	if (!qinstr->started)
+	{
+		if (qinstr->in_context)
+		{
+			Assert(CurrentResourceOwner != NULL);
+			Assert(qinstr->owner == NULL);
+
+			/*
+			 * Enlarge first, as that is the only step that can fail; once the
+			 * context is under TopMemoryContext we must be sure to register
+			 * it.
+			 */
+			ResourceOwnerEnlarge(CurrentResourceOwner);
+			MemoryContextSetParent(qinstr->instr_cxt, TopMemoryContext);
+
+			qinstr->owner = CurrentResourceOwner;
+			ResourceOwnerRememberInstrumentation(qinstr->owner, qinstr);
+		}
+		qinstr->started = true;
+	}
+
 	/* The children have been added to the totals, so it cannot run again */
 	Assert(!qinstr->finalized);
 
-	InstrStart(&qinstr->instr);
+	InstrStartInternal(&qinstr->instr);
 }
 
 void
 InstrQueryStop(QueryInstrumentation *qinstr)
 {
-	InstrStop(&qinstr->instr);
+	InstrStopCommon(&qinstr->instr, &qinstr->instr.total);
 
 	/* For a cursor, pass on what this run (e.g. a FETCH) did */
 	if (qinstr->pass_on_each_run && qinstr->instr.need_stack)
@@ -548,6 +552,17 @@ void
 InstrQueryStopFinalize(QueryInstrumentation *qinstr)
 {
 	InstrQueryFinish(qinstr, false);
+
+	/* Only an entry in a context of its own is released here */
+	if (!qinstr->in_context)
+		return;
+
+	Assert(qinstr->owner != NULL);
+	ResourceOwnerForgetInstrumentation(qinstr->owner, qinstr);
+	qinstr->owner = NULL;
+
+	/* From now on, the entry goes away with the current memory context */
+	MemoryContextSetParent(qinstr->instr_cxt, CurrentMemoryContext);
 }
 
 /*
@@ -614,26 +629,47 @@ InstrQueryRememberChild(QueryInstrumentation *parent, Instrumentation *child)
 	parent->children[parent->nchildren++] = child;
 }
 
-/* note current values during parallel executor startup */
-void
+/*
+ * Allocate a child entry of a query entry, for measuring a part of the
+ * statement separately from its plan nodes, e.g. the serialization done by
+ * EXPLAIN (SERIALIZE).  The caller pushes it onto the stack around the
+ * activity to measure.
+ */
+Instrumentation *
+InstrAllocChild(QueryInstrumentation *qinstr, int instrument_options)
+{
+	Instrumentation *instr;
+
+	instr = MemoryContextAllocZero(InstrQueryGetContext(qinstr),
+								   sizeof(Instrumentation));
+	InstrInitOptions(instr, instrument_options);
+	InstrQueryRememberChild(qinstr, instr);
+
+	return instr;
+}
+
+/* start instrumentation during parallel worker startup */
+QueryInstrumentation *
 InstrStartParallelQuery(void)
 {
-	save_pgBufferUsage = pgBufferUsage;
-	save_pgWalUsage = pgWalUsage;
+	QueryInstrumentation *qinstr = InstrQueryAlloc(INSTRUMENT_BUFFERS | INSTRUMENT_WAL);
+
+	InstrQueryStart(qinstr);
+	return qinstr;
 }
 
 /*
- * Report usage after parallel executor shutdown.  The totals include what the
- * worker's plan nodes did, since the global counters are kept updated
- * alongside the instrumentation stack.
+ * Report what a parallel worker did, to be handed to the leader.  The totals
+ * include what the worker's plan nodes did.
+ *
+ * This releases the entry, so the caller must not use it afterwards.
  */
 void
-InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
+InstrEndParallelQuery(QueryInstrumentation *qinstr, BufferUsage *bufusage, WalUsage *walusage)
 {
-	memset(bufusage, 0, sizeof(BufferUsage));
-	BufferUsageAccumDiff(bufusage, &pgBufferUsage, &save_pgBufferUsage);
-	memset(walusage, 0, sizeof(WalUsage));
-	WalUsageAccumDiff(walusage, &pgWalUsage, &save_pgWalUsage);
+	InstrQueryStopFinalize(qinstr);
+	InstrTotalUsage(qinstr, bufusage, walusage);
+	InstrQueryFree(qinstr);
 }
 
 /*
@@ -641,14 +677,13 @@ InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
  * statement that has no query entry of its own (see InstrQueryAddWorkerUsage
  * otherwise).
  *
- * The usage goes to the global counters, and to whatever entry is current on
- * the stack, e.g. the plan node of an enclosing statement that ran this one
- * through a function, like the statement's own activity.
+ * The usage goes to whatever entry is current on the stack, e.g. the plan
+ * node of an enclosing statement that ran this one through a function, like
+ * the statement's own activity, and the WAL usage also to pgWalUsage.
  */
 void
 InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 {
-	BufferUsageAdd(&pgBufferUsage, bufusage);
 	WalUsageAdd(&pgWalUsage, walusage);
 
 	BufferUsageAdd(&instr_stack.current->bufusage, bufusage);
@@ -661,12 +696,12 @@ InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
  *
  * The totals each worker reports cover everything it did, including its plan
  * nodes, whose per-node statistics the leader retrieves for EXPLAIN only (see
- * ExecParallelRetrieveInstrumentation).  The usage goes to the global
- * counters, and to the query entry's own counters rather than the current
- * stack entry: while the workers are shut down, that is typically the Gather
- * node, whose numbers EXPLAIN would then show the workers' plan node activity
- * in twice, once through these totals and once through the per-node
- * statistics of the nodes below it.
+ * ExecParallelRetrieveInstrumentation).  The usage goes to the query entry's
+ * own counters, and the WAL usage also to pgWalUsage.  It does not go to the
+ * current stack entry: while the workers are shut down, that is typically
+ * the Gather node, whose numbers EXPLAIN would then show the workers' plan
+ * node activity in twice, once through these totals and once through the
+ * per-node statistics of the nodes below it.
  *
  * An entry that does not track buffer/WAL usage is not on the stack, and
  * nothing passes on its counters, so the usage goes to the current entry
@@ -680,7 +715,6 @@ InstrQueryAddWorkerUsage(QueryInstrumentation *qinstr,
 		? &qinstr->instr
 		: instr_stack.current;
 
-	BufferUsageAdd(&pgBufferUsage, bufusage);
 	WalUsageAdd(&pgWalUsage, walusage);
 
 	BufferUsageAdd(&target->bufusage, bufusage);
@@ -710,7 +744,6 @@ InstrInitNode(NodeInstrumentation *instr, int instrument_options, bool async_mod
 {
 	memset(instr, 0, sizeof(NodeInstrumentation));
 	InstrInitOptions(&instr->instr, instrument_options);
-	instr->instr.need_stack = InstrNeedStack(instrument_options);
 	instr->async_mode = async_mode;
 }
 
@@ -749,7 +782,7 @@ InstrStartNodeShutdown(NodeInstrumentation *instr)
 void
 InstrStartNode(NodeInstrumentation *instr)
 {
-	InstrStartCommon(&instr->instr);
+	InstrStart(&instr->instr);
 }
 
 /*
@@ -1022,9 +1055,14 @@ InstrAccumStack(Instrumentation *dst, Instrumentation *add)
 	WalUsageAdd(&dst->walusage, &add->walusage);
 }
 
-/* dst += add */
-void
-BufferUsageAdd(BufferUsage *dst, const BufferUsage *add)
+/*
+ * dst += add
+ *
+ * Always inlined within this file, where it's used for computing statement
+ * totals; dst and add never overlap, which lets the compiler vectorize it.
+ */
+pg_always_inline void
+BufferUsageAdd(BufferUsage *pg_restrict dst, const BufferUsage *pg_restrict add)
 {
 	dst->shared_blks_hit += add->shared_blks_hit;
 	dst->shared_blks_read += add->shared_blks_read;
@@ -1044,39 +1082,9 @@ BufferUsageAdd(BufferUsage *dst, const BufferUsage *add)
 	INSTR_TIME_ADD(dst->temp_blk_write_time, add->temp_blk_write_time);
 }
 
-/* dst += add - sub */
-inline void
-BufferUsageAccumDiff(BufferUsage *dst,
-					 const BufferUsage *add,
-					 const BufferUsage *sub)
-{
-	dst->shared_blks_hit += add->shared_blks_hit - sub->shared_blks_hit;
-	dst->shared_blks_read += add->shared_blks_read - sub->shared_blks_read;
-	dst->shared_blks_dirtied += add->shared_blks_dirtied - sub->shared_blks_dirtied;
-	dst->shared_blks_written += add->shared_blks_written - sub->shared_blks_written;
-	dst->local_blks_hit += add->local_blks_hit - sub->local_blks_hit;
-	dst->local_blks_read += add->local_blks_read - sub->local_blks_read;
-	dst->local_blks_dirtied += add->local_blks_dirtied - sub->local_blks_dirtied;
-	dst->local_blks_written += add->local_blks_written - sub->local_blks_written;
-	dst->temp_blks_read += add->temp_blks_read - sub->temp_blks_read;
-	dst->temp_blks_written += add->temp_blks_written - sub->temp_blks_written;
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_read_time,
-						  add->shared_blk_read_time, sub->shared_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->shared_blk_write_time,
-						  add->shared_blk_write_time, sub->shared_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_read_time,
-						  add->local_blk_read_time, sub->local_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->local_blk_write_time,
-						  add->local_blk_write_time, sub->local_blk_write_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_read_time,
-						  add->temp_blk_read_time, sub->temp_blk_read_time);
-	INSTR_TIME_ACCUM_DIFF(dst->temp_blk_write_time,
-						  add->temp_blk_write_time, sub->temp_blk_write_time);
-}
-
-/* helper functions for WAL usage accumulation */
-void
-WalUsageAdd(WalUsage *dst, const WalUsage *add)
+/* helper functions for WAL usage accumulation; see BufferUsageAdd */
+pg_always_inline void
+WalUsageAdd(WalUsage *pg_restrict dst, const WalUsage *pg_restrict add)
 {
 	dst->wal_bytes += add->wal_bytes;
 	dst->wal_records += add->wal_records;
