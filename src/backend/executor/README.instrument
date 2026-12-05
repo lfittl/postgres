@@ -66,7 +66,7 @@ entries on the stack (ExecutorRun, ExecutorFinish, ExecutorEnd) with an
 instrumentation run.  InstrRunStart remembers the global counters and makes
 instr_sink current; InstrRunStop makes the previous entry current again and
 adds to it what the global counters advanced by, i.e. everything the call
-did, whichever entry recorded it.  (Making instr_sink current in between
+did, whichever entry recorded it, and what its parallel workers did.  (Making instr_sink current in between
 keeps activity outside of the inner query's nodes from reaching the calling
 node twice.)
 
@@ -126,9 +126,18 @@ Parallel Query
 --------------
 
 A parallel worker reports its total buffer and WAL usage to the leader when
-it is done, measured by diffing its own global counters.  The leader adds
-that to pgBufferUsage/pgWalUsage, so that the totals of the statements it is
-running include it (InstrAccumParallelQuery).
+it is done, measured by diffing its own global counters.
+
+Each worker also reports its own activity to the cumulative statistics
+system, so the leader must never count it as its own.  pgBufferUsage and
+pgWalUsage therefore only ever hold what the process did itself, and can be
+reported as they are.  What a leader imports from its workers goes to a
+second set of global counters, pgWorkerBufferUsage and pgWorkerWalUsage
+(InstrAccumParallelQuery).  A QueryInstrumentation diffs those the same way
+as the process' own counters, into a separate worker part, and consumers
+read the complete totals, own activity and worker part, through
+InstrTotalUsage().  As with the process' own activity, this needs nothing
+to be passed on between nested statements, and is unaffected by errors.
 
 With per-node instrumentation, a worker also reports its per-node
 statistics, which the leader keeps apart from its own node entries; EXPLAIN
@@ -136,6 +145,7 @@ combines the two when it prints the plan.  As that already shows what the
 workers did with the nodes they ran, the totals imported for such a query
 are not added to the current stack entry, typically the Gather node.  For a
 query without node entries on the stack they are, so that they show up with
-the plan node that ran the query, like its own activity.  The node that ran
-a query with node entries is given its workers' usage when the run ends,
-through the global counters.
+the plan node that ran the query, like its own activity: stack entries are
+for display only, so adding worker activity to them is harmless.  The node
+that ran a query with node entries is given its workers' usage when the run
+ends, as a run remembers both sets of global counters.

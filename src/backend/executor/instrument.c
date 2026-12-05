@@ -30,6 +30,14 @@ BufferUsage pgBufferUsage;
 static BufferUsage save_pgBufferUsage;
 WalUsage	pgWalUsage;
 static WalUsage save_pgWalUsage;
+BufferUsage pgWorkerBufferUsage;
+WalUsage	pgWorkerWalUsage;
+
+/*
+ * Number of times usage was imported from parallel workers.  This lets a
+ * process that never did skip everything related to the worker counters.
+ */
+static uint64 worker_imports = 0;
 Instrumentation instr_sink;
 
 /*
@@ -40,8 +48,8 @@ typedef struct InstrRun
 {
 	int			stack_size;		/* size of the stack when the run started */
 	int			nest_level;		/* transaction nesting level it started at */
-	BufferUsage bufusage_start; /* global counters when the run started */
-	WalUsage	walusage_start;
+	InstrUsage	usage_start;	/* global counters when the run started */
+	InstrUsage	worker_start;	/* ditto, of what was imported from workers */
 	QueryInstrumentation *owner;	/* whose entries the run pushes */
 } InstrRun;
 
@@ -193,6 +201,20 @@ InstrQueryStart(QueryInstrumentation *qinstr)
 		qinstr->usage_start.bufusage = pgBufferUsage;
 	if (qinstr->need_walusage)
 		qinstr->usage_start.walusage = pgWalUsage;
+
+	/*
+	 * Likewise for what was imported from parallel workers.  As long as the
+	 * process never imported anything, those counters are all zero, like
+	 * worker_start.
+	 */
+	qinstr->worker_imports_start = worker_imports;
+	if (worker_imports != 0)
+	{
+		if (qinstr->need_bufusage)
+			qinstr->worker_start.bufusage = pgWorkerBufferUsage;
+		if (qinstr->need_walusage)
+			qinstr->worker_start.walusage = pgWorkerWalUsage;
+	}
 }
 
 void
@@ -208,21 +230,42 @@ InstrQueryStop(QueryInstrumentation *qinstr)
 	if (qinstr->need_walusage)
 		WalUsageAccumDiff(&qinstr->instr.walusage,
 						  &pgWalUsage, &qinstr->usage_start.walusage);
+
+	/* Common case: no parallel workers were involved */
+	if (worker_imports == qinstr->worker_imports_start)
+		return;
+
+	if (qinstr->need_bufusage)
+		BufferUsageAccumDiff(&qinstr->worker_usage.bufusage,
+							 &pgWorkerBufferUsage,
+							 &qinstr->worker_start.bufusage);
+	if (qinstr->need_walusage)
+		WalUsageAccumDiff(&qinstr->worker_usage.walusage,
+						  &pgWorkerWalUsage,
+						  &qinstr->worker_start.walusage);
+	qinstr->has_worker_usage = true;
 }
 
 /*
  * Total buffer/WAL usage of a statement so far, as of the last
- * InstrQueryStop.  In a parallel leader this includes what its workers did
- * on behalf of the statement.
+ * InstrQueryStop, including what parallel workers did on its behalf.
  */
 void
 InstrTotalUsage(const QueryInstrumentation *qinstr, BufferUsage *bufusage,
 				WalUsage *walusage)
 {
 	if (bufusage)
+	{
 		*bufusage = qinstr->instr.bufusage;
+		if (qinstr->has_worker_usage)
+			BufferUsageAdd(bufusage, &qinstr->worker_usage.bufusage);
+	}
 	if (walusage)
+	{
 		*walusage = qinstr->instr.walusage;
+		if (qinstr->has_worker_usage)
+			WalUsageAdd(walusage, &qinstr->worker_usage.walusage);
+	}
 }
 
 /*
@@ -275,9 +318,18 @@ InstrRunEnd(int idx)
 	if (prev != &instr_sink)
 	{
 		BufferUsageAccumDiff(&prev->bufusage,
-							 &pgBufferUsage, &run->bufusage_start);
+							 &pgBufferUsage, &run->usage_start.bufusage);
 		WalUsageAccumDiff(&prev->walusage,
-						  &pgWalUsage, &run->walusage_start);
+						  &pgWalUsage, &run->usage_start.walusage);
+
+		/*
+		 * The entry is for display only, so unlike the process' own counters
+		 * it also gets what parallel workers did during the run.
+		 */
+		BufferUsageAccumDiff(&prev->bufusage,
+							 &pgWorkerBufferUsage, &run->worker_start.bufusage);
+		WalUsageAccumDiff(&prev->walusage,
+						  &pgWorkerWalUsage, &run->worker_start.walusage);
 	}
 }
 
@@ -312,8 +364,10 @@ InstrRunStart(QueryInstrumentation *qinstr)
 	run->stack_size = instr_stack.stack_size;
 	run->nest_level = GetCurrentTransactionNestLevel();
 	run->owner = qinstr;
-	run->bufusage_start = pgBufferUsage;
-	run->walusage_start = pgWalUsage;
+	run->usage_start.bufusage = pgBufferUsage;
+	run->usage_start.walusage = pgWalUsage;
+	run->worker_start.bufusage = pgWorkerBufferUsage;
+	run->worker_start.walusage = pgWorkerWalUsage;
 
 	InstrPushStack(&instr_sink);
 }
@@ -405,27 +459,31 @@ InstrEndParallelQuery(BufferUsage *bufusage, WalUsage *walusage)
 }
 
 /*
- * Accumulate work done by a parallel worker in the leader's stats.
+ * Import what a parallel worker did, in its leader.
  *
- * The usage goes to the global counters, so that the totals of the statements
- * being run include it.
+ * Each worker reports its own activity to the cumulative statistics system,
+ * so this must never reach the counters of the leader's own activity.  The
+ * usage goes to the separate counters of what was imported from workers,
+ * which the totals of the statements being run include (see
+ * InstrTotalUsage).
  *
  * It is also added to the current stack entry, e.g. the plan node of an
  * enclosing statement that ran this one through a function, like the
- * statement's own activity.  That is unless 'shown_per_node' is set, for the
- * workers of a query with per-node buffer/WAL usage: the leader shows what
- * they did with the plan nodes they ran, from the per-node statistics it
- * retrieves, while the current entry is typically the Gather node, which
- * EXPLAIN would then show that activity in twice.  The entry that ran that
- * query gets the usage when the instrumentation run ends, like everything
- * else the query did.
+ * statement's own activity; stack entries are for display only.  That is
+ * unless 'shown_per_node' is set, for the workers of a query with per-node
+ * buffer/WAL usage: the leader shows what they did with the plan nodes they
+ * ran, from the per-node statistics it retrieves, while the current entry is
+ * typically the Gather node, which EXPLAIN would then show that activity in
+ * twice.  The entry that ran that query gets the usage when the
+ * instrumentation run ends, like everything else the query did.
  */
 void
 InstrAccumParallelQuery(BufferUsage *bufusage, WalUsage *walusage,
 						bool shown_per_node)
 {
-	BufferUsageAdd(&pgBufferUsage, bufusage);
-	WalUsageAdd(&pgWalUsage, walusage);
+	BufferUsageAdd(&pgWorkerBufferUsage, bufusage);
+	WalUsageAdd(&pgWorkerWalUsage, walusage);
+	worker_imports++;
 
 	if (!shown_per_node)
 	{

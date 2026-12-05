@@ -129,6 +129,11 @@ typedef struct Instrumentation
  * which is released along with the QueryInstrumentation: by InstrQueryFree,
  * or on abort by the resource owner it is registered with.
  *
+ * What parallel workers did on the statement's behalf is measured the same
+ * way, from the counters of what this process imported from workers.  The
+ * entry's own counters never include it; consumers get the complete totals
+ * from InstrTotalUsage.
+ *
  * Usage:
  * - Set up caller-provided memory with InstrQueryInit; or, for an entry that
  *   is to have child entries, allocate with InstrQueryAlloc, and release with
@@ -148,7 +153,10 @@ typedef struct Instrumentation
 struct ResourceOwnerData;
 typedef struct QueryInstrumentation
 {
-	/* time, and buffer/WAL usage (read the latter with InstrTotalUsage) */
+	/*
+	 * Time, and the buffer/WAL usage of this process.  Read the latter with
+	 * InstrTotalUsage, which adds the worker part.
+	 */
 	Instrumentation instr;
 
 	/* Original instrument_options flags used to create this instrumentation */
@@ -159,6 +167,17 @@ typedef struct QueryInstrumentation
 
 	/* the global counters at the last InstrQueryStart */
 	InstrUsage	usage_start;
+
+	/*
+	 * Usage imported from parallel workers while the statement ran, which is
+	 * kept apart from the process' own activity, see pgWorkerBufferUsage.
+	 * worker_start is only set up once the process has imported anything, as
+	 * recognized by worker_imports_start.
+	 */
+	InstrUsage	worker_usage;
+	InstrUsage	worker_start;
+	uint64		worker_imports_start;
+	bool		has_worker_usage;	/* anything in worker_usage? */
 
 	/*
 	 * Resource owner responsible for the entry until it is released, or NULL
@@ -235,13 +254,25 @@ typedef struct InstrStackState
 
 /*
  * Running totals of the current backend's buffer/WAL usage, which are never
- * reset.  Statements and other sections of code are measured by diffing them.
+ * reset.  Statements and other sections of code are measured by diffing them,
+ * see QueryInstrumentation.
  *
- * In a parallel leader these include the usage its workers reported back, so
- * that a statement's total covers what was done on its behalf.
+ * These only ever describe the activity of this process, which is what the
+ * cumulative statistics system reports for it.
  */
 extern PGDLLIMPORT BufferUsage pgBufferUsage;
 extern PGDLLIMPORT WalUsage pgWalUsage;
+
+/*
+ * Running totals of the buffer/WAL usage this process imported from parallel
+ * workers as their leader (see InstrAccumParallelQuery), which are never
+ * reset either.  This is kept apart from the process' own activity, as each
+ * worker reports its activity to the cumulative statistics system itself.
+ * The totals of a statement include what the counters advanced by while it
+ * ran, see InstrTotalUsage.
+ */
+extern PGDLLIMPORT BufferUsage pgWorkerBufferUsage;
+extern PGDLLIMPORT WalUsage pgWorkerWalUsage;
 
 /*
  * The entry that is current while nothing wants to know what is going on,
