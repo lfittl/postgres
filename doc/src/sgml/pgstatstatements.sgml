@@ -959,6 +959,15 @@ calls | 2
       The default value is <literal>on</literal>.
       Only superusers can change this setting.
      </para>
+     <para>
+      <command>PREPARE</command> and <command>EXECUTE</command> are not
+      tracked themselves; their costs are counted for the prepared statement
+      instead.  Likewise, <command>DECLARE</command>, and
+      <command>FETCH</command>, <command>MOVE</command> and
+      <command>CLOSE</command> for a cursor whose query is tracked, are not
+      tracked themselves; their costs are counted for the cursor's query,
+      which is tracked at the level the cursor was declared at.
+     </para>
     </listitem>
    </varlistentry>
 

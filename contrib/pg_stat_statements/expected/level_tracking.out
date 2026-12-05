@@ -1143,13 +1143,10 @@ SELECT toplevel, calls, query FROM pg_stat_statements
  toplevel | calls |                          query                           
 ----------+-------+----------------------------------------------------------
  t        |     1 | BEGIN
- t        |     1 | CLOSE foocur
  t        |     1 | COMMIT
- t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * from stats_track_tab
- f        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * from stats_track_tab;
- t        |     1 | FETCH FORWARD $1 FROM foocur
+ t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * from stats_track_tab;
  t        |     1 | SELECT pg_stat_statements_reset() IS NOT NULL AS t
-(7 rows)
+(4 rows)
 
 -- DECLARE CURSOR, all-level tracking with implicit close.
 SET pg_stat_statements.track = 'all';
@@ -1172,9 +1169,8 @@ SELECT toplevel, calls, query FROM pg_stat_statements
   ORDER BY query COLLATE "C", toplevel;
  toplevel | calls |                                 query                                 
 ----------+-------+-----------------------------------------------------------------------
- t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * FROM stats_track_tab WHERE x = $1
- f        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * FROM stats_track_tab WHERE x = $1;
-(2 rows)
+ t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * FROM stats_track_tab WHERE x = $1;
+(1 row)
 
 -- DECLARE CURSOR, top-level tracking.
 SET pg_stat_statements.track = 'top';
@@ -1195,15 +1191,13 @@ CLOSE foocur;
 COMMIT;
 SELECT toplevel, calls, query FROM pg_stat_statements
   ORDER BY query COLLATE "C";
- toplevel | calls |                          query                          
-----------+-------+---------------------------------------------------------
+ toplevel | calls |                          query                           
+----------+-------+----------------------------------------------------------
  t        |     1 | BEGIN
- t        |     1 | CLOSE foocur
  t        |     1 | COMMIT
- t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * FROM stats_track_tab
- t        |     1 | FETCH FORWARD $1 FROM foocur
+ t        |     1 | DECLARE FOOCUR CURSOR FOR SELECT * FROM stats_track_tab;
  t        |     1 | SELECT pg_stat_statements_reset() IS NOT NULL AS t
-(6 rows)
+(4 rows)
 
 -- COPY - all-level tracking.
 SET pg_stat_statements.track = 'all';

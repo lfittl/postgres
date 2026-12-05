@@ -68,6 +68,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/memutils.h"
+#include "utils/portal.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
@@ -860,13 +861,16 @@ pgss_post_parse_analyze(ParseState *pstate, Query *query, const JumbleState *jst
 
 	/*
 	 * If it's EXECUTE, clear the queryId so that stats will accumulate for
-	 * the underlying PREPARE.  But don't do this if we're not tracking
-	 * utility statements, to avoid messing up another extension that might be
-	 * tracking them.
+	 * the underlying PREPARE.  Likewise for DECLARE CURSOR, whose stats
+	 * accumulate for the cursor's query (see pgss_is_cursor_stmt).  But don't
+	 * do this if we're not tracking utility statements, to avoid messing up
+	 * another extension that might be tracking them.
 	 */
 	if (query->utilityStmt)
 	{
-		if (pgss_track_utility && IsA(query->utilityStmt, ExecuteStmt))
+		if (pgss_track_utility &&
+			(IsA(query->utilityStmt, ExecuteStmt) ||
+			 IsA(query->utilityStmt, DeclareCursorStmt)))
 		{
 			query->queryId = INT64CONST(0);
 			return;
@@ -1122,6 +1126,52 @@ pgss_ExecutorEnd(QueryDesc *queryDesc)
 }
 
 /*
+ * Is this a cursor statement whose costs are charged to the cursor's query?
+ *
+ * DECLARE CURSOR parses, plans and starts the cursor's query, and FETCH, MOVE
+ * and CLOSE run it further and end it.  Like EXECUTE for a prepared
+ * statement, such statements are not tracked themselves, and don't increment
+ * the nesting level, so that the cursor's query is tracked at the level the
+ * cursor was declared at, i.e. as a top-level statement if appropriate, with
+ * the costs of all of them.  Otherwise, the query that does the work would
+ * only ever be tracked as a nested statement, while its costs would be spread
+ * over FETCH entries, which are grouped by cursor name rather than by query.
+ *
+ * FETCH, MOVE and CLOSE are only treated this way if we are actually tracking
+ * the cursor's query, which is not the case for e.g. a cursor opened as a
+ * nested statement by a function, or for a holdable cursor after its
+ * transaction has ended, when its query has already been run to completion.
+ * Otherwise they are tracked as usual, so that their costs are not lost.
+ */
+static bool
+pgss_is_cursor_stmt(Node *parsetree)
+{
+	const char *portalname;
+	Portal		portal;
+	pgssQueryState *qstate;
+
+	if (IsA(parsetree, DeclareCursorStmt))
+		return true;
+	else if (IsA(parsetree, FetchStmt))
+		portalname = ((FetchStmt *) parsetree)->portalname;
+	else if (IsA(parsetree, ClosePortalStmt))
+		portalname = ((ClosePortalStmt *) parsetree)->portalname;
+	else
+		return false;
+
+	/* CLOSE ALL, or no such cursor (the statement will fail) */
+	if (portalname == NULL)
+		return false;
+	portal = GetPortalByName(portalname);
+	if (!PortalIsValid(portal) || portal->queryDesc == NULL)
+		return false;
+
+	/* Same condition as in pgss_ExecutorEnd */
+	qstate = GetQueryDescExtensionState(portal->queryDesc, pgss_queryDesc_id);
+	return qstate != NULL && pgss_enabled(qstate->nesting_level);
+}
+
+/*
  * ProcessUtility hook
  */
 static void
@@ -1137,6 +1187,7 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	int			saved_stmt_len = pstmt->stmt_len;
 	PlannedStmtOrigin saved_planOrigin = pstmt->planOrigin;
 	bool		enabled = pgss_track_utility && pgss_enabled(nesting_level);
+	bool		cursor_stmt = pgss_is_cursor_stmt(parsetree);
 
 	/*
 	 * Force utility statements to get queryId zero.  We do this even in cases
@@ -1167,10 +1218,14 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 	 * ensuing EXECUTEs.  This would be confusing.  Since PREPARE doesn't
 	 * actually run the planner (only parse+rewrite), its costs are generally
 	 * pretty negligible and it seems okay to just ignore it.
+	 *
+	 * Statements that run a cursor's query are treated likewise, see
+	 * pgss_is_cursor_stmt.
 	 */
 	if (enabled &&
 		!IsA(parsetree, ExecuteStmt) &&
-		!IsA(parsetree, PrepareStmt))
+		!IsA(parsetree, PrepareStmt) &&
+		!cursor_stmt)
 	{
 		instr_time	start;
 		instr_time	duration;
@@ -1260,14 +1315,16 @@ pgss_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		 * so for EXECUTE; that way, when control reaches pgss_planner or
 		 * pgss_ExecutorStart, we will treat the costs as top-level if
 		 * appropriate.  Likewise, don't bump for PREPARE, so that parse
-		 * analysis will treat the statement as top-level if appropriate.
+		 * analysis will treat the statement as top-level if appropriate.  The
+		 * same goes for statements that run a cursor's query.
 		 *
 		 * To be absolutely certain we don't mess up the nesting level,
 		 * evaluate the bump_level condition just once.
 		 */
 		bool		bump_level =
 			!IsA(parsetree, ExecuteStmt) &&
-			!IsA(parsetree, PrepareStmt);
+			!IsA(parsetree, PrepareStmt) &&
+			!cursor_stmt;
 
 		if (bump_level)
 			nesting_level++;
