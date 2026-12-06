@@ -251,29 +251,26 @@ standard_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	estate->es_jit_flags = queryDesc->plannedstmt->jitFlags;
 
 	/*
-	 * Set up the query's instrumentation entry, if anybody asked for
-	 * instrumentation.
+	 * Set up the query-level instrumentation entry, if anybody asked for
+	 * instrumentation: it is the parent of the node and trigger
+	 * instrumentation of EXPLAIN (ANALYZE), it receives what parallel workers
+	 * did on behalf of the query, and it is the innermost query entry on the
+	 * instrumentation stack while the query runs (see InstrQueryCurrent).
+	 * Extensions request timing, buffer or WAL usage via query_instr_options
+	 * and read query_instr afterwards; ensure none has allocated it itself.
 	 *
-	 * With per-node instrumentation (EXPLAIN ANALYZE), it owns the plan
-	 * nodes' entries, which do not live in the per-query memory, see
-	 * InstrQueryAlloc.  Otherwise it only measures the query as a whole, and
-	 * can live in the per-query memory like everything else.
-	 *
-	 * Extensions request timing, buffer or WAL usage of the query as a whole
-	 * via query_instr_options, and read query_instr afterwards, which is only
-	 * set if they did; ensure none has allocated it itself.
+	 * A query without an entry (e.g. a statement nested in a top-level one
+	 * that pg_stat_statements tracks) is accounted to whatever entry is
+	 * current while it runs, including what its parallel workers did (see
+	 * ExecParallelFinish), so nothing is lost by not setting one up.
 	 */
 	Assert(queryDesc->query_instr == NULL);
-	if (queryDesc->instrument_options)
-		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options,
-												 queryDesc->query_instr_options);
-	else if (queryDesc->query_instr_options)
+	if (queryDesc->instrument_options || queryDesc->query_instr_options)
 	{
-		estate->es_query_instr = palloc_object(QueryInstrumentation);
-		InstrQueryInit(estate->es_query_instr, queryDesc->query_instr_options);
-	}
-	if (queryDesc->query_instr_options)
+		estate->es_query_instr = InstrQueryAlloc(queryDesc->instrument_options |
+												 queryDesc->query_instr_options);
 		queryDesc->query_instr = estate->es_query_instr;
+	}
 
 	/*
 	 * Set up an AFTER-trigger statement context, unless told not to, or
@@ -470,7 +467,7 @@ standard_ExecutorFinish(QueryDesc *queryDesc)
 		AfterTriggerEndQuery(estate);
 
 	if (estate->es_query_instr)
-		InstrQueryStop(estate->es_query_instr);
+		InstrQueryStopFinalize(estate->es_query_instr);
 
 	MemoryContextSwitchTo(oldcontext);
 
@@ -512,8 +509,7 @@ standard_ExecutorEnd(QueryDesc *queryDesc)
 
 	Assert(estate != NULL);
 
-	/* an entry that owns plan node entries needs to be released below */
-	query_instr = queryDesc->instrument_options ? estate->es_query_instr : NULL;
+	query_instr = estate->es_query_instr;
 
 	if (estate->es_parallel_workers_to_launch > 0)
 		pgstat_update_parallel_workers_stats((PgStat_Counter) estate->es_parallel_workers_to_launch,
